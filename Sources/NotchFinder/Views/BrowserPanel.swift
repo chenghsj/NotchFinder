@@ -1,6 +1,5 @@
 import AppKit
 import SwiftUI
-import UniformTypeIdentifiers
 
 private struct FileSelectionEffect: ViewModifier {
     let browser: FileBrowser
@@ -20,16 +19,51 @@ private struct FileStatusText: View {
     private var message: String {
         if browser.isUpdatingFiles { return L10n.text("正在處理檔案…") }
         if browser.isLoading { return L10n.text("正在讀取…") }
+        let locale = L10n.locale
         let selectedCount = browser.selection.count
-        return selectedCount > 0 ? L10n.text("已選取 %@ 個", String(describing: selectedCount)) : L10n.text("%@ 個項目", String(describing: itemCount))
+        return selectedCount > 0
+            ? L10n.text("已選取 %@ 個", selectedCount.formatted(.number.locale(locale)))
+            : L10n.text("%@ 個項目", itemCount.formatted(.number.locale(locale)))
+    }
+}
+
+private struct TrashProgressBar: View {
+    let progress: FileOperationHistory.TrashProgress
+    let font: Font
+
+    var body: some View {
+        let label: String
+        let fraction: Double?
+        switch progress.current {
+        case .preparing:
+            label = L10n.text("正在準備清空垃圾桶…")
+            fraction = nil
+        case .removing(let name, let value):
+            label = L10n.text("正在刪除「%@」…", name)
+            fraction = value
+        case .authorizing:
+            label = L10n.text("正在處理需要授權的項目…")
+            fraction = nil
+        }
+        return VStack(alignment: .leading, spacing: 5) {
+            HStack {
+                Text(label).lineLimit(1).truncationMode(.middle)
+                Spacer()
+                if let fraction {
+                    Text(fraction.formatted(.percent.locale(L10n.locale))).monospacedDigit()
+                }
+            }
+            ProgressView(value: fraction)
+                .progressViewStyle(.linear)
+                .accessibilityLabel(label)
+        }
+        .font(font)
+        .padding(.horizontal, 12)
+        .padding(.vertical, 8)
     }
 }
 
 struct BrowserPanel: View {
-    private static let breadcrumbFolderIcon = NSWorkspace.shared.icon(for: .folder)
-    private static let breadcrumbVolumeIcon = NSWorkspace.shared.icon(forFile: "/")
-    private static let sidebarEjectSymbol = "eject.fill"
-
     let tabs: BrowserTabs
     @Bindable var settings: NotchSettings
     let quickLookSources: QuickLookSources
@@ -45,15 +79,9 @@ struct BrowserPanel: View {
     @State private var showsFilter = false
     @State private var sidebarDragStart: Double?
     @State private var draggedSidebarWidth: Double?
-    @State private var sidebarDropIndex: Int?
-    @State private var hoveredEjectVolume: BrowserLocation.ID?
-    @State private var ejectError: (title: String, message: String)?
     @State private var filterFocused = false
 
     private let sidebarDividerWidth: CGFloat = 7
-    private let sidebarToolbarSpacing: CGFloat = 4
-    private let sidebarToolbarInset: CGFloat = 8
-    private let sidebarRowSpacing: CGFloat = 2
     private var browser: FileBrowser { tabs.active.browser }
     private var displayModeSelection: Binding<FileDisplayMode> {
         let browser = browser
@@ -67,10 +95,11 @@ struct BrowserPanel: View {
     private var toolbarHeight: CGFloat { 46 * toolbarScale }
     private var toolbarButtonSide: CGFloat { 28 * toolbarScale }
     private var toolbarGroupInset: CGFloat { 2 * toolbarScale }
-    private var sidebarIconSize: CGFloat { panelIconSize + 2 }
-    private var sidebarRowHeight: CGFloat { max(27, panelIconSize + 11, panelTextSize + 12) }
+    private var tabBarHeight: CGFloat { panelTextSize + 15 }
+    private var tabBarTextSize: CGFloat { max(11, panelTextSize - 1) }
+    private var tabBarIconSize: CGFloat { max(11, panelTextSize - 1) }
     private var sidebarMinimumWidth: Double {
-        let controlsWidth = 3 * (toolbarButtonSide + sidebarToolbarSpacing) + 2 * sidebarToolbarInset
+        let controlsWidth = 3 * (toolbarButtonSide + 4) + 16
         return max(NotchSettings.sidebarWidths.lowerBound, Double(controlsWidth))
     }
     private var browserMinimumWidth: Double {
@@ -85,7 +114,20 @@ struct BrowserPanel: View {
                               max(sidebarMinimumWidth, availableWidth - browserMinimumWidth))
             let width = min(max(draggedSidebarWidth ?? settings.sidebarWidth, sidebarMinimumWidth), maximum)
             HStack(spacing: 0) {
-                sidebar.frame(width: width)
+                BrowserSidebar(
+                    tabs: tabs,
+                    settings: settings,
+                    preset: preset,
+                    toolbarHeight: toolbarHeight,
+                    toolbarButtonSide: toolbarButtonSide,
+                    panelIconSize: panelIconSize,
+                    panelTextSize: panelTextSize,
+                    close: close,
+                    openSettings: openSettings,
+                    confirmEmptyTrash: confirmEmptyTrash,
+                    releaseSearchFocus: { filterFocused = false }
+                )
+                .frame(width: width)
                 sidebarDivider(width: width, maximum: maximum)
                 browserPane
             }
@@ -124,28 +166,30 @@ struct BrowserPanel: View {
         .onChange(of: settings.showsClipboardInSidebar) { _, visible in
             if !visible { tabs.closeClipboard() }
         }
-        .alert(ejectError?.title ?? "", isPresented: Binding(
-            get: { ejectError != nil },
-            set: { if !$0 { ejectError = nil } }
-        ), presenting: ejectError) { _ in } message: { error in
-            Text(error.message)
+        .sheet(item: Binding(
+            get: { browser.inspectedItems },
+            set: { browser.inspectedItems = $0 }
+        )) { request in
+            FileInfoView(request: request, browser: browser, settings: settings)
         }
     }
 
     private var browserPane: some View {
         let clipboard = tabs.showsClipboard ? clipboardHistory.timeline : nil
         return VStack(spacing: 0) {
-            if let clipboard {
-                clipboardToolbar(current: clipboard.current)
-            } else {
-                toolbar
+            VStack(spacing: 0) {
+                if let clipboard {
+                    clipboardToolbar(current: clipboard.current)
+                } else {
+                    toolbar
+                }
+                if tabs.items.count > 1 {
+                    tabBar
+                }
             }
-            Divider()
-            if tabs.items.count > 1 {
-                tabBar
+            .background(preset.contentColor)
+            if let clipboard {
                 Divider()
-            }
-            if let clipboard {
                 ClipboardContentsView(rows: clipboard.rows, history: clipboardHistory,
                                       searchRequest: settings.searchRequest,
                                       interfaceSize: settings.interfaceSize,
@@ -155,6 +199,9 @@ struct BrowserPanel: View {
             } else {
                 folderContents
             }
+            if let progress = browser.trashProgress {
+                TrashProgressBar(progress: progress, font: settings.panelFont(size: panelTextSize - 1))
+            }
         }
         .background(preset.windowColor)
     }
@@ -163,6 +210,7 @@ struct BrowserPanel: View {
     private var folderContents: some View {
         let listing = browser.listing
         if let request = browser.editing {
+            Divider()
             FileNameEditor(browser: browser, request: request, textSize: panelTextSize)
                 .id(request.title)
             Divider()
@@ -176,32 +224,18 @@ struct BrowserPanel: View {
             .frame(maxWidth: .infinity, maxHeight: .infinity)
             .background(preset.contentColor)
         Divider()
-        if browser.showsTrash, let request = browser.trashRecovery {
-            VStack(alignment: .leading, spacing: 6) {
-                let hasApp = request.items.contains { ($0.name as NSString).pathExtension.lowercased() == "app" }
-                Text(hasApp
-                     ? L10n.text("請檢查「App 管理」是否允許 Notch Finder 刪除其他 App，再按「重試」。也可以在 Finder 選取「立即刪除⋯」。")
-                     : L10n.text("你可以在 Finder 選取「立即刪除⋯」，或調整權限後重試。"))
-                    .fixedSize(horizontal: false, vertical: true)
-                HStack {
-                    if hasApp { Button(L10n.text("App 管理設定⋯"), action: FileAccess.openAppManagementSettings) }
-                    Button(L10n.text("在 Finder 中顯示"), action: browser.revealRemainingTrashItems)
-                    Button(L10n.text("重試")) { browser.emptyTrash(retrying: request) }
-                }
-                .controlSize(.small)
-                .disabled(browser.isUpdatingFiles)
-            }
-            .font(settings.panelFont(size: panelTextSize - 1))
-            .frame(maxWidth: .infinity, alignment: .leading)
-            .padding(8)
+        if browser.showsTrash, browser.trashProgress == nil, let request = browser.trashRecovery {
+            TrashRecoveryBanner(request: request, browser: browser,
+                                font: settings.panelFont(size: panelTextSize - 1))
             Divider()
         }
-        pathBar
-        footer(for: listing)
+        BrowserPathBar(tabs: tabs, settings: settings, panelIconSize: panelIconSize,
+                       panelTextSize: panelTextSize, confirmEmptyTrash: confirmEmptyTrash)
+        if browser.trashProgress == nil { footer(for: listing) }
     }
 
     private func clipboardToolbar(current: ClipboardSnapshot?) -> some View {
-        glassToolbar {
+        PanelGlassToolbar {
             HStack(spacing: 9) {
                 toolbarButton(L10n.text("返回目前的資料夾"), symbol: "chevron.backward", action: tabs.closeClipboard)
                 Text(L10n.text("剪貼簿"))
@@ -260,19 +294,10 @@ struct BrowserPanel: View {
 
     private var toolbar: some View {
         GeometryReader { geometry in
-            glassToolbar { toolbarContent(width: geometry.size.width) }
+            PanelGlassToolbar { toolbarContent(width: geometry.size.width) }
                 .animation(filterAnimation, value: showsFilter)
         }
         .frame(height: toolbarHeight)
-    }
-
-    @ViewBuilder
-    private func glassToolbar<Content: View>(@ViewBuilder content: () -> Content) -> some View {
-        if #available(macOS 26, *) {
-            GlassEffectContainer(spacing: 0) { content() }
-        } else {
-            content()
-        }
     }
 
     private func toolbarContent(width: CGFloat) -> some View {
@@ -338,7 +363,7 @@ struct BrowserPanel: View {
         toolbarGroup {
             HStack(spacing: 0) {
                 groupedToolbarButton(L10n.text("上一個資料夾"), symbol: "chevron.backward",
-                                     isEnabled: browser.canGoBack, action: browser.goBack)
+                                     isEnabled: browser.canGoBack, action: tabs.goBack)
                 Divider().frame(height: 13 * toolbarScale).accessibilityHidden(true)
                 groupedToolbarButton(L10n.text("下一個資料夾"), symbol: "chevron.forward",
                                      isEnabled: browser.canGoForward, action: tabs.goForward)
@@ -402,13 +427,14 @@ struct BrowserPanel: View {
     }
 
     private var tabBar: some View {
-        glassToolbar {
+        PanelGlassToolbar {
             HStack(spacing: 5) {
-                BrowserTabStrip(tabs: tabs, height: toolbarButtonSide, iconSize: panelIconSize, textSize: panelTextSize)
-                toolbarButton(L10n.text("新增分頁"), symbol: "plus", action: tabs.add)
+                BrowserTabStrip(tabs: tabs, height: tabBarHeight, iconSize: tabBarIconSize, textSize: tabBarTextSize)
+                toolbarButton(L10n.text("新增分頁"), symbol: "plus",
+                              side: tabBarHeight, symbolSize: tabBarIconSize, action: tabs.add)
             }
             .padding(.horizontal, 12)
-            .padding(.vertical, 4 * toolbarScale)
+            .padding(.bottom, 8)
         }
     }
 
@@ -422,6 +448,23 @@ struct BrowserPanel: View {
                 }
                 Divider()
             }
+            Menu(L10n.text("排序方式")) {
+                let usesPreferredSort = browser.tableSortOrder.isEmpty
+                ForEach(FileSort.allCases, id: \.self) { option in
+                    Button {
+                        browser.selectSort(option)
+                    } label: {
+                        if usesPreferredSort && settings.fileSort == option {
+                            Label(option.title, systemImage: "checkmark")
+                        } else {
+                            Text(option.title)
+                        }
+                    }
+                }
+                Divider()
+                Toggle(L10n.text("將資料夾保持在最上方"), isOn: $settings.foldersFirst)
+            }
+            Divider()
             if browser.canPinFolder {
                 Button(browser.isPinned ? L10n.text("從側欄移除") : L10n.text("加入側欄"), action: browser.toggleFavorite)
                 Divider()
@@ -452,8 +495,7 @@ struct BrowserPanel: View {
         @Bindable var browser = self.browser
         let isEmpty = browser.filter.isEmpty
         let field = HStack(spacing: 6) {
-            Image(systemName: "magnifyingglass")
-                .font(.system(size: panelIconSize))
+            toolbarSymbol("magnifyingglass")
                 .foregroundStyle(.secondary)
             FolderSearchField(text: $browser.filter, focused: $filterFocused,
                               textSize: panelTextSize, fontStyle: settings.appearance.fontStyle)
@@ -471,7 +513,8 @@ struct BrowserPanel: View {
                 }
             }
             .labelStyle(.iconOnly)
-            .font(.system(size: panelIconSize))
+            .imageScale(.medium)
+            .font(.system(size: panelIconSize, weight: .regular))
             .buttonStyle(.plain)
             .foregroundStyle(.secondary)
         }
@@ -493,342 +536,6 @@ struct BrowserPanel: View {
         } else {
             field.background(.quaternary, in: Capsule())
         }
-    }
-
-    private var sidebar: some View {
-        VStack(spacing: 0) {
-            glassToolbar {
-                HStack(spacing: sidebarToolbarSpacing) {
-                    toolbarButton(L10n.text("收合"), symbol: "xmark", symbolScale: 0.7, action: close)
-                    Spacer(minLength: 0)
-                    toolbarButton(settings.panelPinned ? L10n.text("解除固定面板") : L10n.text("固定面板"),
-                                  symbol: settings.panelPinned ? "pin.fill" : "pin", selected: settings.panelPinned) {
-                        settings.panelPinned.toggle()
-                    }
-                    toolbarButton(L10n.text("設定…"), symbol: "gearshape", action: openSettings)
-                }
-                .padding(.horizontal, sidebarToolbarInset)
-                .frame(height: toolbarHeight)
-            }
-
-            sidebarLocations
-
-            if settings.showsClipboardInSidebar {
-                let selected = tabs.showsClipboard
-                Button {
-                    filterFocused = false
-                    tabs.showClipboard()
-                } label: {
-                    sidebarLabel(L10n.text("剪貼簿"), symbol: "clipboard", selected: selected)
-                }
-                .buttonStyle(PanelButtonStyle(selected: selected))
-                .accessibilityAddTraits(selected ? .isSelected : [])
-                .padding(.horizontal, 8)
-                .padding(.bottom, 4)
-            }
-
-            Menu {
-                ForEach(PanelTheme.allCases, id: \.self) { option in
-                    Button {
-                        settings.selectColorMode(option)
-                    } label: {
-                        if settings.appearance.colorMode == option {
-                            Label(option.label, systemImage: "checkmark")
-                        } else {
-                            Text(option.label)
-                        }
-                    }
-                }
-            } label: {
-                Label {
-                    Text(settings.appearance.colorMode.label)
-                        .font(settings.panelFont(size: panelTextSize))
-                } icon: {
-                    Image(systemName: "circle.lefthalf.filled")
-                        .font(.system(size: panelIconSize))
-                }
-            }
-            .menuStyle(.borderlessButton)
-            .accessibilityLabel(L10n.text("外觀"))
-            .accessibilityValue(settings.appearance.colorMode.label)
-            .help(L10n.text("切換面板外觀"))
-            .frame(maxWidth: .infinity, alignment: .leading)
-            .padding(.horizontal, 13)
-            .frame(height: PanelFooterStyle.rowHeight)
-            .padding(.bottom, PanelFooterStyle.bottomPadding)
-        }
-        .background(preset.windowColor.opacity(colorScheme == .dark ? 0.74 : 0.83))
-    }
-
-    private var sidebarLocations: some View {
-        let locations = browser.sidebar
-        let favorites = locations.visibleFavorites
-        let places = locations.visibleLocations
-        let tags = locations.visibleTags
-        return ScrollView {
-            VStack(alignment: .leading, spacing: 12) {
-                if locations.showsRecents {
-                    let selected = browser.showsRecentItems && !tabs.showsClipboard
-                    Button(action: tabs.showRecentItems) {
-                        sidebarLabel(L10n.text("最近項目"), symbol: "clock", selected: selected)
-                    }
-                    .buttonStyle(PanelButtonStyle(selected: selected))
-                    .accessibilityAddTraits(selected ? .isSelected : [])
-                }
-
-                VStack(alignment: .leading, spacing: 3) {
-                    sidebarHeading(L10n.text("喜好項目"))
-                    VStack(alignment: .leading, spacing: sidebarRowSpacing) {
-                        if favorites.isEmpty {
-                            Text(L10n.text("將資料夾拖到這裡"))
-                                .font(settings.panelFont(size: panelTextSize))
-                                .foregroundStyle(.secondary)
-                                .padding(9)
-                        }
-                        ForEach(favorites) { location in
-                            sidebarRow(location)
-                                .onDrag { SidebarFolderDrop.provider(for: location.url) }
-                        }
-                    }
-                    .frame(maxWidth: .infinity, minHeight: 26, alignment: .topLeading)
-                    .contentShape(.rect)
-                    .overlay(alignment: .top) {
-                        if let index = sidebarDropIndex {
-                            Rectangle()
-                                .fill(Color(nsColor: .secondaryLabelColor))
-                                .frame(height: 1)
-                                .offset(y: CGFloat(index) * (sidebarRowHeight + sidebarRowSpacing))
-                                .accessibilityHidden(true)
-                                .allowsHitTesting(false)
-                        }
-                    }
-                    .onDrop(of: SidebarFolderDrop.types, delegate: SidebarFolderDrop(
-                        sidebar: locations, visibleItems: favorites,
-                        rowHeight: sidebarRowHeight, rowSpacing: sidebarRowSpacing, insertionIndex: $sidebarDropIndex
-                    ))
-                }
-
-                if !places.isEmpty {
-                    VStack(alignment: .leading, spacing: sidebarRowSpacing) {
-                        sidebarHeading(L10n.text("位置"))
-                        ForEach(places) { location in
-                            sidebarRow(location, canEject: locations.canEject(location))
-                                .fileDrop(location.url == locations.trashDirectory ? .trash : .folder(location.url),
-                                          browser: browser)
-                        }
-                    }
-                }
-
-                if !tags.isEmpty {
-                    VStack(alignment: .leading, spacing: sidebarRowSpacing) {
-                        sidebarHeading(L10n.text("標籤"))
-                        ForEach(tags, id: \.self) { tag in
-                            let selected = !tabs.showsClipboard && browser.destination == .tag(tag)
-                            Button {
-                                tabs.showTag(tag)
-                            } label: {
-                                sidebarLabel(tag, symbol: "tag", selected: selected)
-                            }
-                            .buttonStyle(PanelButtonStyle(selected: selected))
-                            .accessibilityAddTraits(selected ? .isSelected : [])
-                        }
-                    }
-                }
-            }
-            .padding(.horizontal, 8)
-            .padding(.vertical, 7)
-        }
-        .frame(maxHeight: .infinity)
-    }
-
-    private func sidebarHeading(_ title: String) -> some View {
-        Text(title)
-            .font(settings.panelFont(size: panelTextSize - 1, weight: .semibold))
-            .foregroundStyle(.secondary)
-            .padding(.leading, 9)
-            .accessibilityAddTraits(.isHeader)
-    }
-
-    private func sidebarRow(_ location: BrowserLocation, canEject: Bool = false) -> some View {
-        let sidebar = browser.sidebar
-        let selected = !tabs.showsClipboard && browser.destination == .folder(location.url)
-        return Button {
-            tabs.navigate(to: location.url)
-        } label: {
-            sidebarLabel(location.name, selected: selected) {
-                SidebarLocationIcon(location: location, size: sidebarIconSize)
-            }
-            .padding(.trailing, canEject ? sidebarRowHeight : 0)
-        }
-        .buttonStyle(PanelButtonStyle(selected: selected, highlightsOnHover: hoveredEjectVolume != location.id))
-        .accessibilityAddTraits(selected ? .isSelected : [])
-        .contextMenu {
-            if location.url == sidebar.trashDirectory {
-                Button(L10n.text("清空垃圾桶…"), role: .destructive, action: confirmEmptyTrash)
-                    .disabled(browser.isUpdatingFiles)
-            } else if canEject {
-                Button(L10n.text("退出「%@」", location.name), systemImage: Self.sidebarEjectSymbol) { eject(location) }
-                    .disabled(sidebar.isEjectingVolume)
-            } else if sidebar.canRemove(location) {
-                Button(L10n.text("從側邊欄移除"), systemImage: "minus.circle") { sidebar.remove(location) }
-            }
-        }
-        .overlay(alignment: .trailing) {
-            if canEject {
-                let title = L10n.text("退出「%@」", location.name)
-                let isHovered = hoveredEjectVolume == location.id && !sidebar.isEjectingVolume
-                Button { eject(location) } label: {
-                    Image(systemName: Self.sidebarEjectSymbol)
-                        .font(.system(size: panelIconSize - 4))
-                        .foregroundStyle(Color(nsColor: isHovered ? .secondaryLabelColor : .tertiaryLabelColor))
-                        .frame(width: sidebarRowHeight, height: sidebarRowHeight)
-                        .contentShape(.rect)
-                }
-                .buttonStyle(.plain)
-                .disabled(sidebar.isEjectingVolume)
-                .accessibilityLabel(title)
-                .help(title)
-                .onHover { hovered in
-                    if hovered { hoveredEjectVolume = location.id }
-                    else if hoveredEjectVolume == location.id { hoveredEjectVolume = nil }
-                }
-                .onDisappear {
-                    if hoveredEjectVolume == location.id { hoveredEjectVolume = nil }
-                }
-                .padding(.trailing, 5)
-            }
-        }
-    }
-
-    private func eject(_ location: BrowserLocation) {
-        let sidebar = browser.sidebar
-        Task {
-            do {
-                try await sidebar.eject(location)
-            } catch {
-                ejectError = (L10n.text("無法退出「%@」", location.name), error.localizedDescription)
-            }
-        }
-    }
-
-    private func sidebarLabel(_ title: String, symbol: String, selected: Bool) -> some View {
-        sidebarLabel(title, selected: selected) {
-            Image(systemName: symbol)
-                .font(.system(size: sidebarIconSize))
-        }
-    }
-
-    private func sidebarLabel<Icon: View>(_ title: String, selected: Bool, @ViewBuilder icon: () -> Icon) -> some View {
-        HStack(spacing: 5) {
-            icon()
-                .foregroundStyle(Color.accentColor)
-                .frame(width: sidebarIconSize + 3)
-            Text(title)
-                .font(settings.panelFont(size: panelTextSize, weight: selected ? .semibold : .regular))
-                .lineLimit(1)
-            Spacer(minLength: 0)
-        }
-        .frame(height: sidebarRowHeight)
-        .padding(.horizontal, 9)
-    }
-
-    private var pathBar: some View {
-        HStack(spacing: 7) {
-            Group {
-                if let search = browser.destination.spotlightSearch {
-                    Label(browser.title, systemImage: search == .recents ? "clock" : "tag")
-                        .font(settings.panelFont(size: panelTextSize - 1))
-                        .foregroundStyle(.secondary)
-                } else {
-                    breadcrumbTrail(browser.breadcrumbs)
-                }
-            }
-            .frame(maxWidth: .infinity, alignment: .leading)
-            if browser.showsTrash {
-                Button(L10n.text("清空垃圾桶…"), action: confirmEmptyTrash)
-                    .controlSize(.small)
-                    .disabled(browser.isUpdatingFiles)
-            }
-            Button(L10n.text("上一層"), systemImage: "arrow.up", action: tabs.goUp)
-                .labelStyle(.iconOnly)
-                .buttonStyle(.plain)
-                .font(.system(size: panelIconSize - 2, weight: .medium))
-                .foregroundStyle(.secondary)
-                .help(L10n.text("上一層"))
-                .disabled(!browser.canGoUp)
-        }
-        .padding(.horizontal, 12)
-        .frame(height: 24)
-    }
-
-    private func breadcrumbTrail(_ breadcrumbs: [URL]) -> some View {
-        let parents = breadcrumbs.dropLast()
-        return ViewThatFits(in: .horizontal) {
-            HStack(spacing: 5) {
-                ForEach(parents, id: \.self) { folder in
-                    Button {
-                        tabs.navigate(to: folder)
-                    } label: {
-                        breadcrumb(for: folder)
-                    }
-                    .buttonStyle(.plain)
-                    .help(folder.path)
-                    breadcrumbSeparator
-                }
-                currentBreadcrumb
-            }
-            .fixedSize(horizontal: true, vertical: false)
-
-            HStack(spacing: 5) {
-                if !parents.isEmpty {
-                    Menu {
-                        ForEach(parents.reversed(), id: \.self) { folder in
-                            Button(browser.name(for: folder)) { tabs.navigate(to: folder) }
-                        }
-                    } label: {
-                        Image(systemName: "ellipsis")
-                            .font(.system(size: panelIconSize - 2))
-                            .frame(width: 17, height: 17)
-                    }
-                    .menuStyle(.borderlessButton)
-                    .menuIndicator(.hidden)
-                    .fixedSize()
-                    .accessibilityLabel(L10n.text("上層資料夾"))
-                    .help(L10n.text("上層資料夾"))
-                    breadcrumbSeparator
-                }
-                currentBreadcrumb
-            }
-        }
-        .font(settings.panelFont(size: panelTextSize - 1))
-        .foregroundStyle(.secondary)
-        .frame(height: 19)
-    }
-
-    private var currentBreadcrumb: some View {
-        breadcrumb(for: browser.directory)
-            .help(browser.directory.path)
-    }
-
-    private func breadcrumb(for folder: URL) -> some View {
-        Label {
-            Text(browser.name(for: folder))
-        } icon: {
-            Image(nsImage: folder.path == "/" ? Self.breadcrumbVolumeIcon : Self.breadcrumbFolderIcon)
-                .renderingMode(.original)
-                .resizable()
-                .scaledToFit()
-                .frame(width: panelIconSize, height: panelIconSize)
-                .accessibilityHidden(true)
-        }
-            .lineLimit(1)
-            .truncationMode(.middle)
-    }
-
-    private var breadcrumbSeparator: some View {
-        Image(systemName: "chevron.right")
-            .font(.system(size: panelIconSize - 6))
-            .accessibilityHidden(true)
     }
 
     private func footer(for listing: FileListing) -> some View {
@@ -869,25 +576,17 @@ struct BrowserPanel: View {
         showsFilter = !browser.filter.isEmpty
     }
 
-    @ViewBuilder
-    private func toolbarButton(_ title: String, symbol: String, symbolScale: CGFloat = 1, selected: Bool = false,
+    private func toolbarButton(_ title: String, symbol: String, selected: Bool = false,
+                               side: CGFloat? = nil, symbolSize: CGFloat? = nil,
                                action: @escaping () -> Void) -> some View {
-        let button = Button(action: action) {
-            toolbarSymbol(symbol)
-                .scaleEffect(symbolScale)
-                .foregroundStyle(selected ? Color.accentColor : Color.primary)
-                .frame(width: toolbarButtonSide, height: toolbarButtonSide)
-                .contentShape(.circle)
-        }
-        .accessibilityLabel(title)
-        .accessibilityAddTraits(selected ? .isSelected : [])
-        .help(title)
-
-        if #available(macOS 26, *) {
-            glassCircle(button.buttonStyle(.plain))
-        } else {
-            button.buttonStyle(PanelButtonStyle(selected: selected, cornerRadius: toolbarButtonSide / 2))
-        }
+        PanelToolbarButton(
+            title: title,
+            symbol: symbol,
+            selected: selected,
+            side: side ?? toolbarButtonSide,
+            symbolSize: symbolSize ?? panelIconSize,
+            action: action
+        )
     }
 
     @ViewBuilder
@@ -899,24 +598,94 @@ struct BrowserPanel: View {
         }
     }
 
-    private func toolbarSymbol(_ name: String) -> some View {
+    private func toolbarSymbol(_ name: String, size: CGFloat? = nil) -> some View {
+        PanelToolbarSymbol(name: name, size: size ?? panelIconSize)
+    }
+}
+
+private struct TrashRecoveryBanner: View {
+    let request: TrashRemovalRequest
+    let browser: FileBrowser
+    let font: Font
+
+    var body: some View {
+        let isAutomation = request.recoveryReason == .finderAutomation
+        let hasApp = request.items.contains { ($0.name as NSString).pathExtension.lowercased() == "app" }
+        let recoveryText = isAutomation
+            ? L10n.text("請在「自動化」設定中允許 Notch Finder 控制 Finder，再按「重試」。也可以在 Finder 選取「立即刪除⋯」。")
+            : hasApp
+            ? L10n.text("請檢查「App 管理」是否允許 Notch Finder 刪除其他 App，再按「重試」。也可以在 Finder 選取「立即刪除⋯」。")
+            : L10n.text("你可以在 Finder 選取「立即刪除⋯」，或調整權限後重試。")
+        VStack(alignment: .leading, spacing: 6) {
+            Text(recoveryText)
+                .fixedSize(horizontal: false, vertical: true)
+            HStack {
+                if isAutomation {
+                    Button(L10n.text("自動化設定⋯"), action: FileAccess.openAutomationSettings)
+                } else if hasApp {
+                    Button(L10n.text("App 管理設定⋯"), action: FileAccess.openAppManagementSettings)
+                }
+                Button(L10n.text("在 Finder 中顯示"), action: browser.revealRemainingTrashItems)
+                Button(L10n.text("重試")) { browser.emptyTrash(retrying: request) }
+            }
+            .controlSize(.small)
+            .disabled(browser.isUpdatingFiles)
+        }
+        .font(font)
+        .frame(maxWidth: .infinity, alignment: .leading)
+        .padding(8)
+    }
+}
+
+struct PanelGlassToolbar<Content: View>: View {
+    @ViewBuilder let content: () -> Content
+
+    var body: some View {
+        if #available(macOS 26, *) {
+            GlassEffectContainer(spacing: 0) { content() }
+        } else {
+            content()
+        }
+    }
+}
+
+struct PanelToolbarSymbol: View {
+    let name: String
+    let size: CGFloat
+
+    var body: some View {
         Image(systemName: name)
             .symbolRenderingMode(.monochrome)
-            .resizable()
-            .scaledToFit()
-            .frame(width: panelIconSize, height: panelIconSize)
-            .font(.system(size: panelIconSize, weight: .medium))
+            .imageScale(.medium)
+            .font(.system(size: size, weight: .regular))
     }
+}
 
-    private func iconButton(_ title: String, symbol: String, selected: Bool = false, action: @escaping () -> Void) -> some View {
-        Button(action: action) {
-            toolbarSymbol(symbol)
-                .foregroundStyle(selected ? Color.accentColor : .primary)
-                .frame(width: 28, height: 27)
+struct PanelToolbarButton: View {
+    let title: String
+    let symbol: String
+    var selected = false
+    let side: CGFloat
+    let symbolSize: CGFloat
+    let action: () -> Void
+
+    var body: some View {
+        let button = Button(action: action) {
+            PanelToolbarSymbol(name: symbol, size: symbolSize)
+                .foregroundStyle(selected ? Color.accentColor : Color.primary)
+                .frame(width: side, height: side)
+                .contentShape(.circle)
         }
-        .buttonStyle(PanelButtonStyle(selected: selected, cornerRadius: 13))
         .accessibilityLabel(title)
+        .accessibilityAddTraits(selected ? .isSelected : [])
         .help(title)
+
+        if #available(macOS 26, *) {
+            button.buttonStyle(.plain)
+                .glassEffect(.regular.interactive(), in: .circle)
+        } else {
+            button.buttonStyle(PanelButtonStyle(selected: selected, cornerRadius: side / 2))
+        }
     }
 }
 

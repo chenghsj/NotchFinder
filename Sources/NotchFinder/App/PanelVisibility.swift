@@ -12,6 +12,7 @@ struct PanelVisibility {
         let insideAnyTrigger: Bool
         let insidePanel: Bool
         let mouseDown: Bool
+        var draggingFiles: Bool = false
         let trackingEvents: Bool
         let resizing: Bool
         let editing: Bool
@@ -78,7 +79,7 @@ struct PanelVisibility {
             if !sample.insideTrigger { state = .hidden(enteredAt: nil) }
 
         case .hidden(let enteredAt):
-            guard sample.insideTrigger, !sample.mouseDown else {
+            guard sample.insideTrigger, !sample.mouseDown || sample.draggingFiles else {
                 state = .hidden(enteredAt: nil)
                 return nil
             }

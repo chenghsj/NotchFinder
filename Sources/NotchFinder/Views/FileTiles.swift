@@ -1,5 +1,4 @@
 import AppKit
-import QuickLookThumbnailing
 import SwiftUI
 
 struct FileTiles: View {
@@ -76,29 +75,34 @@ struct FileTiles: View {
         let selected = browser.selection.contains(entry.id)
         return Button { select(entry.id) } label: {
             VStack(spacing: 6) {
-                if layout == .filmstrip && !entry.isFolder {
+                if layout == .filmstrip && !entry.isFolder && !entry.supportsMediaThumbnail {
                     GalleryThumbnail(entry: entry, side: side, loadsFileIcon: browser.fileIconsEnabled)
                 } else {
                     BrowserFileIcon(entry: entry, side: side, loadsFileIcon: browser.fileIconsEnabled)
                 }
-                Text(entry.name)
-                    .font(settings.panelFont(size: interfaceSize.panelText))
-                    .multilineTextAlignment(.center)
-                    .truncationMode(.middle)
-                    .lineLimit(nameLines)
+                HStack(spacing: 4) {
+                    if !entry.tags.isEmpty {
+                        FileTagDots(tags: entry.tags, size: max(7, interfaceSize.panelText - 4))
+                    }
+                    Text(entry.name)
+                        .font(settings.panelFont(size: interfaceSize.panelText))
+                        .multilineTextAlignment(.center)
+                        .truncationMode(.middle)
+                        .lineLimit(nameLines)
+                }
             }
             .padding(4)
         }
         .buttonStyle(PanelButtonStyle(selected: selected))
         .accessibilityAddTraits(selected ? .isSelected : [])
-        .simultaneousGesture(TapGesture(count: 2).onEnded { browser.openItems([entry.id]) })
+        .accessibilityAction(named: L10n.text("開啟")) { browser.openItems([entry.id]) }
         .contextMenu {
             FileCommands(browser: browser, items: selected ? browser.selection : [entry.id],
                          cleanupInstaller: settings.cleansDiskImageAfterInstall)
         }
         .help(entry.name)
         .folderDrop(entry.canExpand ? entry.url : nil, browser: browser)
-        .background(FileDragSource(entry: entry, entries: entries, browser: browser,
+        .background(FileDragSource(entry: entry, browser: browser,
                                    allowsMovingSelection: true, didEnd: onFileDragEnded,
                                    selectOnPress: { select(entry.id) }))
     }
@@ -133,10 +137,7 @@ private struct GalleryThumbnail: View {
         BrowserFileIcon(entry: entry, side: side, loadsFileIcon: loadsFileIcon, thumbnail: thumbnail)
             .task(id: entry) {
                 thumbnail = nil
-                let request = QLThumbnailGenerator.Request(fileAt: entry.url, size: CGSize(width: side, height: side),
-                                                           scale: displayScale, representationTypes: .thumbnail)
-                let representation = try? await QLThumbnailGenerator.shared.generateBestRepresentation(for: request)
-                if !Task.isCancelled { thumbnail = representation?.nsImage }
+                thumbnail = await FileIconCache.quickLookThumbnail(at: entry.url, side: side, scale: displayScale, iconMode: true)
             }
     }
 }

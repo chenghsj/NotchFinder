@@ -42,9 +42,9 @@ Enable **Automatically Check for Updates** to receive update notifications. Notc
 ## Features
 
 - Browse folders in tabs, each with its own back and forward history. Switch between Icon, List, Column, and Gallery views. Expand folders inline in List view, select a folder to browse its contents in the next column, or select a thumbnail to preview a file in Gallery.
-- Open Recents, Downloads, iCloud Drive, and mounted drives from the sidebar. Drag a folder into Favorites to keep it handy.
-- Preview files and folder contents with Quick Look. Drag files into other apps or use the context menu to copy, rename, or move them to Trash.
-- Search and preview text, images, and files from the clipboard. Copy items back to the clipboard, paste text or images into the previous app, or paste files into the current folder.
+- Open Recents, Downloads, iCloud Drive, mounted drives, and colored Finder tags from the sidebar. Drag a folder into Favorites to keep it handy, or drag files onto a sidebar tag to label them.
+- Preview files and folder contents with Quick Look, or inspect metadata, folder sizes, lock state, and Finder tags with Get Info. Drag files into other apps, drag files to the notch to open the panel and drop them into a folder, or use the context menu to open with another app, duplicate, copy, rename, create and color custom Finder tags, put back from Trash, or delete immediately.
+- Search, pin, delete, and preview text, images, and files from the clipboard. Copy items back to the clipboard, paste text or images into the previous app, or paste files into the current folder.
 - Install an app from a mounted disk image using **Install in Applications** in its context menu. In **Settings → File Browser**, you can choose to eject the volume and move the `.dmg` to Trash after installation.
 - Resize the panel by dragging its sides or bottom corners. Adjust the interface size, theme, accent color, and hover behavior in Settings. The panel respects the macOS Reduce Motion setting.
 
@@ -94,6 +94,8 @@ Use **Settings → General → Interface Language** to change Notch Finder’s l
 
 To quit Notch Finder, choose **Quit Notch Finder** from **Settings → General** or from the menu bar icon.
 
+To uninstall, open **Settings → Uninstall** and confirm. Notch Finder moves itself to the Trash and removes its login item, preferences, clipboard history, and caches. Files you browsed or copied are preserved.
+
 ### Keyboard shortcuts
 
 | Action | Default shortcut |
@@ -103,7 +105,9 @@ To quit Notch Finder, choose **Quit Notch Finder** from **Settings → General**
 | Pin or unpin the panel | `⌘⇧P` |
 | Open or focus search in the current file or clipboard view | `⌘F` |
 | Show or hide search in the current file or clipboard view | `⌘K` |
-| Quick Look | `Space` |
+| Quick Look / Get Info | `Space` / `⌘I` |
+| Duplicate / New Tag | `⌘D` / `⌃⌘T` |
+| Move to Trash / Delete Immediately | `⌘⌫` / `⌥⌘⌫` |
 | New tab / Close tab | `⌘T` / `⌘W` |
 | Next tab / Previous tab | `⌃⇥` / `⌃⇧⇥` |
 | Undo / Redo a file operation | `⌘Z` / `⇧⌘Z` |

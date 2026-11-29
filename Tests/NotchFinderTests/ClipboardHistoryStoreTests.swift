@@ -116,6 +116,60 @@ struct ClipboardHistoryStoreTests {
         history.setRecording(false)
     }
 
+    @Test func pinnedEntriesSurviveExpirationAndEvictionAndSingleDeleteRemovesPayload() throws {
+        let fixture = try Fixture()
+        defer { fixture.cleanUp() }
+        let board = NSPasteboard.withUniqueName()
+        defer { board.releaseGlobally() }
+        let store = ClipboardHistoryStore(url: fixture.archive)
+        let expiredPinned = ClipboardHistory.Entry(
+            copiedAt: .now.addingTimeInterval(-30 * 86_400),
+            contents: .text("Pinned Forever"),
+            isPinned: true
+        )
+        let expiredUnpinned = ClipboardHistory.Entry(
+            copiedAt: .now.addingTimeInterval(-30 * 86_400),
+            contents: .text("Expired Unpinned"),
+            isPinned: false
+        )
+        try store.save([expiredPinned, expiredUnpinned])
+
+        let history = ClipboardHistory(pasteboard: board, defaults: fixture.defaults, storageURL: fixture.archive)
+        history.retention = .day
+        history.finishSaving()
+        #expect(history.entries.map(\.contents) == [.text("Pinned Forever")])
+        #expect(history.entries.first?.isPinned == true)
+
+        history.setPreviewVisible(true)
+        history.setRecording(true)
+        for index in 0..<35 {
+            board.clearContents()
+            try #require(board.setString("Transient \(index)", forType: .string))
+            history.sample(allowPrompt: true)
+        }
+        history.finishSaving()
+        #expect(history.entries.count == ClipboardHistoryStore.maxEntries)
+        #expect(history.entries.contains { $0.id == expiredPinned.id && $0.isPinned })
+
+        let latestRow = try #require(history.timeline.rows.first { $0.contents == .text("Transient 34") })
+        let latestPayloadID = try #require(history.entries.first { $0.contents == .text("Transient 34") }?.id)
+        #expect(FileManager.default.fileExists(atPath: fixture.payloadURL(for: latestPayloadID).path))
+        history.delete(latestRow)
+        history.finishSaving()
+        #expect(!history.entries.contains { $0.id == latestPayloadID })
+        #expect(!FileManager.default.fileExists(atPath: fixture.payloadURL(for: latestPayloadID).path))
+        // Unchanged pasteboard content stays suppressed after explicit deletion until a new copy arrives.
+        history.sample(allowPrompt: true)
+        #expect(!history.timeline.rows.contains { $0.contents == .text("Transient 34") })
+
+        let pinnedRow = try #require(history.timeline.rows.first { $0.contents == .text("Pinned Forever") })
+        history.togglePin(pinnedRow)
+        history.finishSaving()
+        #expect(!history.entries.contains { $0.id == expiredPinned.id })
+        history.setRecording(false)
+        history.setPreviewVisible(false)
+    }
+
     private struct Fixture {
         let directory: URL
         let defaults: UserDefaults

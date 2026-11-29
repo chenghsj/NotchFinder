@@ -37,7 +37,7 @@ struct FileColumns: View {
         return List(selection: selection) {
             ForEach(column.entries) { entry in
                 row(entry)
-                    .background(FileDragSource(entry: entry, entries: column.entries, browser: browser,
+                    .background(FileDragSource(entry: entry, browser: browser, scope: .column(column.id),
                                                didEnd: onFileDragEnded,
                                                selectOnPress: { browser.selectColumnItems([entry.id], in: column.id) }))
                     .tag(entry.id)
@@ -53,6 +53,7 @@ struct FileColumns: View {
         .contextMenu(forSelectionType: URL.self) { items in
             FileCommands(browser: browser, items: items, cleanupInstaller: settings.cleansDiskImageAfterInstall)
         } primaryAction: { items in
+            if NotchPanel.current?.shouldIgnorePrimaryAction(for: items) == true { return }
             browser.openItems(items)
         }
         .overlay {
@@ -80,6 +81,9 @@ struct FileColumns: View {
                 .truncationMode(.middle)
                 .help(entry.name)
             Spacer(minLength: 0)
+            if !entry.tags.isEmpty {
+                FileTagDots(tags: entry.tags, size: max(8, size.panelText - 4))
+            }
             if entry.canExpand {
                 Image(systemName: "chevron.forward")
                     .font(.system(size: max(8, size.panelIcon - 5), weight: .medium))

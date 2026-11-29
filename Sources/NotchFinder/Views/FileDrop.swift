@@ -58,6 +58,10 @@ struct FileDropRegion: NSViewRepresentable {
         case .folder:
             if !optionDown, sameVolume, allowed.contains(.move) { return .move }
             return allowed.contains(.copy) ? .copy : []
+        case .tag:
+            if allowed.contains(.link) { return .link }
+            if allowed.contains(.copy) { return .copy }
+            return allowed.contains(.generic) ? .generic : []
         }
     }
 

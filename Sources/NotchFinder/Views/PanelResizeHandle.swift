@@ -31,21 +31,28 @@ struct PanelResizeHandle: NSViewRepresentable {
     let update: (CGSize) -> Void
     let end: () -> Void
     var edge: Edge = .bottomRight
+    var toolTipText = L10n.text("拖曳以調整視窗大小")
+    var accessibilityLabelText = L10n.text("調整視窗大小")
 
     func at(_ edge: Edge) -> Self {
         var grip = self
         grip.edge = edge
+        grip.toolTipText = L10n.text("拖曳以調整視窗大小")
+        grip.accessibilityLabelText = L10n.text("調整視窗大小")
         return grip
     }
 
     func makeNSView(context: Context) -> Grip {
-        Grip(edge: edge)
+        let grip = Grip(edge: edge)
+        grip.updateLocalization(toolTip: toolTipText, accessibilityLabel: accessibilityLabelText)
+        return grip
     }
 
     func updateNSView(_ view: Grip, context: Context) {
         view.begin = begin
         view.update = update
         view.end = end
+        view.updateLocalization(toolTip: toolTipText, accessibilityLabel: accessibilityLabelText)
     }
 
     final class Grip: NSView {
@@ -58,10 +65,13 @@ struct PanelResizeHandle: NSViewRepresentable {
         init(edge: Edge) {
             self.edge = edge
             super.init(frame: .zero)
-            toolTip = L10n.text("拖曳以調整視窗大小")
             setAccessibilityElement(edge == .bottomRight)
             setAccessibilityRole(.growArea)
-            setAccessibilityLabel(L10n.text("調整視窗大小"))
+        }
+
+        func updateLocalization(toolTip tip: String, accessibilityLabel label: String) {
+            if toolTip != tip { toolTip = tip }
+            if accessibilityLabel() != label { setAccessibilityLabel(label) }
         }
 
         @available(*, unavailable)

@@ -10,6 +10,176 @@ import os
 @Suite(.serialized)
 @MainActor
 struct ArchitectureRegressionTests {
+    @Test func isolatedTrashKeepsCollisionsAndSupportsUndoRedoAndEmptying() throws {
+        let fixture = try TestWorkspace()
+        defer { fixture.cleanUp() }
+        let trash = try fixture.createFolder("Trash")
+        let source = fixture.directory.appending(path: "Copy.txt")
+        let existing = trash.appending(path: "Copy.txt")
+        try Data([1]).write(to: source)
+        try Data([2]).write(to: existing)
+
+        let move = try FileReversal.trash(source, location: .isolated(trash))
+        #expect(move.item.deletingLastPathComponent().path == trash.path)
+        #expect(try Data(contentsOf: move.item) == Data([1]))
+        let redo = try move.reverse()
+        #expect(try Data(contentsOf: source) == Data([1]))
+        let again = try redo.reverse()
+        #expect(again.item == move.item)
+        #expect(try Data(contentsOf: existing) == Data([2]))
+        try LocalFileOperations.emptyTrash(at: trash)
+        #expect(try FileManager.default.contentsOfDirectory(atPath: trash.path).isEmpty)
+    }
+
+    @Test func emptyingDeepTrashUsesBoundedDescriptors() throws {
+        let fixture = try TestWorkspace()
+        defer { fixture.cleanUp() }
+        let trash = try fixture.createFolder("Trash")
+        var deepest = trash
+        for _ in 0..<265 { deepest.appendPathComponent("d", isDirectory: true) }
+        try FileManager.default.createDirectory(at: deepest, withIntermediateDirectories: true)
+        try Data().write(to: deepest.appending(path: "leaf"))
+
+        func nextDescriptor() throws -> Int32 {
+            let fd = dup(STDERR_FILENO)
+            try #require(fd >= 0)
+            close(fd)
+            return fd
+        }
+        let baseline = try nextDescriptor()
+        var highest = baseline
+        try LocalFileOperations.emptyTrash(at: trash, progress: { _ in
+            if let next = try? nextDescriptor() { highest = max(highest, next) }
+        })
+        #expect(highest < baseline + 64)
+        #expect(try FileManager.default.contentsOfDirectory(atPath: trash.path).isEmpty)
+    }
+
+    @Test func authorizedRetryUnlocksTheOriginalBundleAndRestoresItOnFailure() throws {
+        let fixture = try TestWorkspace()
+        defer { fixture.cleanUp() }
+        let trash = try fixture.createFolder("Trash")
+        let app = trash.appending(path: "Locked.app")
+        let protected = app.appending(path: "Protected")
+        try FileManager.default.createDirectory(at: protected, withIntermediateDirectories: true)
+        try Data().write(to: protected.appending(path: "item"))
+        try #require(chmod(protected.path, 0o100) == 0 && chflags(app.path, UInt32(UF_IMMUTABLE)) == 0)
+        defer { _ = chflags(app.path, 0); _ = chmod(protected.path, 0o700) }
+
+        func runHelper(_ request: TrashRemovalRequest) throws -> [TrashRemovalRequest.RemovalFailure] {
+            let command = try #require(request.commands.first)
+            let process = Process(), output = Pipe()
+            process.executableURL = URL(filePath: "/bin/sh")
+            process.arguments = ["-c", command]
+            process.standardOutput = output
+            try process.run()
+            let data = output.fileHandleForReading.readDataToEndOfFile()
+            process.waitUntilExit()
+            try #require(process.terminationStatus == 0)
+            return try JSONDecoder().decode([TrashRemovalRequest.RemovalFailure].self, from: data)
+        }
+        var retried = false
+        try LocalFileOperations.emptyTrash(at: trash) { request in
+            retried = true
+            #expect(try !runHelper(request).isEmpty)
+            var info = stat()
+            try #require(lstat(app.path, &info) == 0 && info.st_flags & UInt32(UF_IMMUTABLE) != 0)
+            // Simulate the helper gaining access to the protected child without elevating the test.
+            try #require(chmod(protected.path, 0o700) == 0)
+            let outside = fixture.directory.appending(path: "Keep")
+            let linked = protected.appending(path: "Shared")
+            try Data([42]).write(to: outside)
+            try FileManager.default.linkItem(at: outside, to: linked)
+            try #require(chflags(outside.path, UInt32(UF_IMMUTABLE)) == 0)
+            defer { _ = chflags(outside.path, 0) }
+            #expect(try !runHelper(request).isEmpty)
+            #expect(lstat(outside.path, &info) == 0 && info.st_flags & UInt32(UF_IMMUTABLE) != 0)
+            #expect(lstat(app.path, &info) == 0 && info.st_flags & UInt32(UF_IMMUTABLE) != 0)
+            try #require(chflags(outside.path, 0) == 0)
+            let locked = protected.appending(path: "Locked resource")
+            try Data().write(to: locked)
+            try #require(chflags(locked.path, UInt32(UF_IMMUTABLE)) == 0)
+            try #require(chflags(protected.path, UInt32(UF_IMMUTABLE)) == 0)
+            defer { _ = chflags(protected.path, 0); _ = chflags(locked.path, 0) }
+            #expect(try runHelper(request).isEmpty)
+            #expect(try Data(contentsOf: outside) == Data([42]))
+        }
+        #expect(retried)
+        #expect(try FileManager.default.contentsOfDirectory(atPath: trash.path).isEmpty)
+    }
+
+    @Test func emptyingTrashRemovesAppWithReadOnlyResources() throws {
+        let fixture = try TestWorkspace()
+        defer { fixture.cleanUp() }
+        let manager = FileManager.default
+        let trash = try fixture.createFolder("Trash")
+        let resources = trash.appending(path: "Example.app/Contents/Resources")
+        try manager.createDirectory(at: resources, withIntermediateDirectories: true)
+        let outside = try fixture.createFolder("Outside")
+        let kept = outside.appending(path: "Keep.txt")
+        try Data([42]).write(to: kept)
+        try manager.createSymbolicLink(at: resources.appending(path: "Link"), withDestinationURL: outside)
+        try Data().write(to: resources.appending(path: "Icon.icns"))
+        try manager.setAttributes([.posixPermissions: 0o555], ofItemAtPath: resources.path)
+        defer { try? manager.setAttributes([.posixPermissions: 0o755], ofItemAtPath: resources.path) }
+
+        var fractions: [Double] = []
+        try LocalFileOperations.emptyTrash(at: trash, authorize: { _ in throw CocoaError(.fileWriteNoPermission) }, progress: { update in
+            if case .removing(let name, let fraction) = update {
+                #expect(name == "Example.app")
+                fractions.append(fraction)
+            }
+        })
+        #expect(fractions.first == 0 && fractions.last == 1)
+        #expect(fractions.contains { $0 > 0 && $0 < 1 })
+        #expect(fractions == fractions.sorted())
+        #expect(try manager.contentsOfDirectory(atPath: trash.path).isEmpty)
+        #expect(try Data(contentsOf: kept) == Data([42]))
+    }
+
+    @Test func emptyingTrashRemovesAnOwnedLockedAppAndLockedResources() throws {
+        let fixture = try TestWorkspace()
+        defer { fixture.cleanUp() }
+        let trash = try fixture.createFolder("Trash")
+        let app = trash.appending(path: "Locked.app")
+        let resources = app.appending(path: "Contents/Resources")
+        try FileManager.default.createDirectory(at: resources, withIntermediateDirectories: true)
+        let icon = resources.appending(path: "Icon.icns")
+        try Data().write(to: icon)
+        for url in [icon, resources, app] {
+            try #require(chflags(url.path, UInt32(UF_IMMUTABLE)) == 0)
+        }
+        defer { for url in [app, resources, icon] { _ = chflags(url.path, 0) } }
+
+        try LocalFileOperations.emptyTrash(at: trash) { _ in throw CocoaError(.fileWriteNoPermission) }
+        #expect(try FileManager.default.contentsOfDirectory(atPath: trash.path).isEmpty)
+    }
+
+    @Test func failedAppRemovalRestoresLocksAndKeepsExternalHardLinksLocked() throws {
+        let fixture = try TestWorkspace()
+        defer { fixture.cleanUp() }
+        let manager = FileManager.default
+        let trash = try fixture.createFolder("Trash")
+        let app = trash.appending(path: "Shared.app")
+        try manager.createDirectory(at: app, withIntermediateDirectories: false)
+        let outside = fixture.directory.appending(path: "Keep")
+        try Data([42]).write(to: outside)
+        try manager.linkItem(at: outside, to: app.appending(path: "Linked"))
+        try #require(chflags(outside.path, UInt32(UF_IMMUTABLE)) == 0)
+        defer { _ = chflags(outside.path, 0) }
+        try #require(chmod(app.path, 0o555) == 0 && chflags(app.path, UInt32(UF_IMMUTABLE)) == 0)
+        defer { _ = chflags(app.path, 0); _ = chmod(app.path, 0o755) }
+
+        #expect(throws: LocalFileOperations.Failure.self) {
+            try LocalFileOperations.emptyTrash(at: trash) { _ in throw CocoaError(.userCancelled) }
+        }
+        var remaining = stat(), kept = stat()
+        #expect(lstat(app.path, &remaining) == 0 && remaining.st_flags & UInt32(UF_IMMUTABLE) != 0)
+        #expect(remaining.st_mode & 0o777 == 0o555)
+        #expect(lstat(outside.path, &kept) == 0 && kept.st_flags & UInt32(UF_IMMUTABLE) != 0)
+        #expect(try Data(contentsOf: outside) == Data([42]))
+    }
+
     @Test func emptyingTrashRemovesHiddenAndNestedItemsWithoutFollowingLinks() throws {
         let fixture = try TestWorkspace()
         defer { fixture.cleanUp() }
@@ -99,7 +269,7 @@ struct ArchitectureRegressionTests {
             let folder = trash.appendingPathComponent(name)
             try manager.createDirectory(at: folder, withIntermediateDirectories: false)
             try manager.createSymbolicLink(at: folder.appending(path: "link"), withDestinationURL: keeper)
-            try manager.setAttributes([.posixPermissions: 0o500], ofItemAtPath: folder.path)
+            try manager.setAttributes([.posixPermissions: 0o100], ofItemAtPath: folder.path)
         }
         let regular = trash.appending(path: "ordinary")
         try Data().write(to: regular)
@@ -157,6 +327,10 @@ struct ArchitectureRegressionTests {
             try request.checkResult(cancelled: false, errors: ["Input/output error"])
         }
         #expect(ioFailure?.trashRecovery == nil)
+        let structuredDenial = #expect(throws: LocalFileOperations.Failure.self) {
+            try request.checkResult(cancelled: false, denied: true, errors: ["權限不足"])
+        }
+        #expect(structuredDenial?.trashRecovery?.items.map(\.name) == [item.lastPathComponent])
 
         let moved = fixture.directory.appending(path: "Moved")
         try FileManager.default.moveItem(at: trash, to: moved)
@@ -175,7 +349,7 @@ struct ArchitectureRegressionTests {
         let app = trash.appending(path: "Test.app", directoryHint: .isDirectory)
         try manager.createDirectory(at: app, withIntermediateDirectories: false)
         try Data().write(to: app.appending(path: "CodeResources"))
-        try manager.setAttributes([.posixPermissions: 0o500], ofItemAtPath: app.path)
+        try manager.setAttributes([.posixPermissions: 0o100], ofItemAtPath: app.path)
         defer { try? manager.setAttributes([.posixPermissions: 0o700], ofItemAtPath: app.path) }
         let failure = #expect(throws: LocalFileOperations.Failure.self) {
             try LocalFileOperations.emptyTrash(at: trash) { request in
@@ -514,7 +688,7 @@ struct ArchitectureRegressionTests {
         let manager = FileManager.default
         try manager.createDirectory(at: protected, withIntermediateDirectories: false)
         try Data().write(to: protected.appending(path: "Contents"))
-        try manager.setAttributes([.posixPermissions: 0o500], ofItemAtPath: protected.path)
+        try manager.setAttributes([.posixPermissions: 0o100], ofItemAtPath: protected.path)
         defer { try? manager.setAttributes([.posixPermissions: 0o700], ofItemAtPath: protected.path) }
 
         var reads = 0
@@ -531,10 +705,20 @@ struct ArchitectureRegressionTests {
         origin.browser.emptyTrash { request in
             throw LocalFileOperations.Failure("Permission denied", trashRecovery: request)
         }
+        #expect(origin.browser.trashProgress?.current == .preparing)
         tabs.add()
         tabs.close(origin.id)
         let browser = tabs.active.browser
+        #expect(browser.trashProgress?.current == .preparing)
+        var canFinishQuit = false
+        browser.trashProgress?.onFinish = {
+            #expect(browser.trashProgress == nil && !browser.isUpdatingFiles)
+            canFinishQuit = true
+        }
+        #expect(!canFinishQuit)
         try await waitUntil { !browser.isUpdatingFiles }
+        #expect(canFinishQuit)
+        #expect(browser.trashProgress == nil)
         if !panelVisible { #expect(reads == 0) }
         tabs.setPanelVisible(true)
         defer { tabs.setPanelVisible(false) }
@@ -548,7 +732,7 @@ struct ArchitectureRegressionTests {
         try manager.setAttributes([.posixPermissions: 0o700], ofItemAtPath: protected.path)
         browser.emptyTrash(retrying: retry) { _ in Issue.record("Retry should use normal access") }
         try await waitUntil { !browser.isUpdatingFiles && !browser.isLoading }
-        #expect(browser.trashRecovery == nil && browser.openError == nil)
+        #expect(browser.trashRecovery == nil && browser.openError == nil && browser.trashProgress == nil)
         #expect(browser.entries.map(\.name) == ["New.txt"])
         #expect(manager.fileExists(atPath: newcomer.path))
     }
@@ -1396,7 +1580,18 @@ struct ArchitectureRegressionTests {
         #expect(browser.selection == [target])
         #expect(sortKeyReads.withLock { $0 } == readsBeforeClick)
         #expect(browser.listing.entries.first?.id == target)
-        #expect(sortKeyReads.withLock { $0 } > readsBeforeClick)
+        let readsAfterFirstListing = sortKeyReads.withLock { $0 }
+        #expect(readsAfterFirstListing > readsBeforeClick)
+
+        // Selection and transient error changes reuse the cached listing without re-sorting.
+        browser.selectItems([files[0].id])
+        browser.showOperationMessage("Notice")
+        #expect(browser.listing.entries.first?.id == target)
+        #expect(sortKeyReads.withLock { $0 } == readsAfterFirstListing)
+
+        browser.filter = "Item-99"
+        #expect(browser.listing.entries.allSatisfy { $0.name.contains("Item-99") })
+        #expect(sortKeyReads.withLock { $0 } > readsAfterFirstListing)
     }
 
     @Test func wideListRestoresNarrowedColumnsAfterFolderNavigation() async throws {
@@ -1808,6 +2003,515 @@ struct ArchitectureRegressionTests {
         settings.foldersFirst = false
         browser.setTableSortOrder([])
         #expect(names() == ["A.txt", "B.txt", "C.txt", "Folder", "A.txt", "B.txt", "C.txt"])
+    }
+
+    @Test func hoverPollingPausesWhenIdleDisabledOrAsleepAndEveryScreenHasATrigger() throws {
+        let fixture = try TestWorkspace()
+        defer { fixture.cleanUp() }
+        let app = NSApplication.shared
+        let previousAppearance = app.appearance
+        defer { app.appearance = previousAppearance }
+        let settings = NotchSettings(defaults: fixture.defaults)
+        settings.startupFolder = .custom
+        settings.customFolder = fixture.directory.path
+        settings.hoverEnabled = false
+        settings.autoHide = false
+        settings.animation = .off
+        let board = NSPasteboard.withUniqueName()
+        defer { board.releaseGlobally() }
+        let clipboard = ClipboardHistory(pasteboard: board, defaults: fixture.defaults,
+                                         storageURL: fixture.directory.appending(path: "history.plist"))
+        let controller = NotchController(settings: settings, shortcuts: PanelShortcuts(defaults: fixture.defaults),
+                                         clipboardHistory: clipboard)
+        controller.start()
+        defer {
+            controller.prepareToShowPreferences()
+            controller.stop()
+        }
+        #expect(!controller.isHoverPollingActive)
+
+        controller.showPanel()
+        #expect(controller.isHoverPollingActive)
+        controller.prepareToShowPreferences()
+        #expect(!controller.isHoverPollingActive)
+
+        settings.hoverEnabled = true
+        #expect(controller.isHoverPollingActive)
+        NSWorkspace.shared.notificationCenter.post(name: NSWorkspace.screensDidSleepNotification, object: nil)
+        #expect(!controller.isHoverPollingActive)
+        NSWorkspace.shared.notificationCenter.post(name: NSWorkspace.screensDidWakeNotification, object: nil)
+        #expect(controller.isHoverPollingActive)
+
+        let notchedFrame = NSRect(x: 0, y: 0, width: 1512, height: 982)
+        let notch = try #require(NotchGeometry(
+            frame: notchedFrame, topInset: 32,
+            leftArea: NSRect(x: 0, y: 950, width: 640, height: 32),
+            rightArea: NSRect(x: 872, y: 950, width: 640, height: 32)
+        ))
+        let externalFrame = NSRect(x: 1512, y: 0, width: 2560, height: 1440)
+        let externalVisible = NSRect(x: 1512, y: 0, width: 2560, height: 1415)
+        #expect(NotchGeometry.trigger(frame: notchedFrame, visibleFrame: notchedFrame, notch: notch) == notch.trigger)
+        let externalTrigger = NotchGeometry.trigger(frame: externalFrame, visibleFrame: externalVisible, notch: nil)
+        #expect(externalTrigger.midX == externalFrame.midX && externalFrame.contains(NSPoint(x: externalTrigger.midX, y: externalFrame.maxY - 1)))
+    }
+
+    @Test func hiddenItemsPreferenceSynchronizesAcrossTabsWithoutReadingInactiveTabs() async throws {
+        let fixture = try TestWorkspace()
+        defer { fixture.cleanUp() }
+        let folderA = try fixture.createFolder("A")
+        let folderB = try fixture.createFolder("B")
+        try Data().write(to: folderA.appending(path: ".secretA"))
+        try Data().write(to: folderB.appending(path: ".secretB"))
+
+        var readsByFolder: [URL: Int] = [:]
+        let source = BrowserContentRefresh.Source(
+            read: { destination, includeHidden in
+                if case .folder(let folder) = destination {
+                    readsByFolder[folder, default: 0] += 1
+                }
+                return try await FileBrowser.readContents(at: destination, includeHidden: includeHidden)
+            },
+            searchUpdates: BrowserContentRefresh.Source.live.searchUpdates
+        )
+        let settings = NotchSettings(defaults: fixture.defaults)
+        let board = NSPasteboard.withUniqueName()
+        defer { board.releaseGlobally() }
+        let history = ClipboardHistory(pasteboard: board, defaults: fixture.defaults,
+                                       storageURL: fixture.directory.appending(path: "history.plist"))
+        let tabs = BrowserTabs(initialDirectory: folderA, settings: settings, clipboardHistory: history, contentSource: source)
+        let tabA = tabs.active
+        tabs.setPanelVisible(true)
+        defer { tabs.setPanelVisible(false) }
+        try await waitUntil { !tabA.browser.isLoading }
+        #expect(tabA.browser.entries.isEmpty)
+
+        tabs.add()
+        let tabB = tabs.active
+        tabs.navigate(to: folderB)
+        try await waitUntil { !tabB.browser.isLoading }
+        let readsABeforeToggle = readsByFolder[folderA, default: 0]
+
+        settings.showsHiddenItems = true
+        #expect(tabA.browser.showsHidden && tabB.browser.showsHidden)
+        try await waitUntil { tabB.browser.entries.map(\.url.lastPathComponent) == [".secretB"] }
+        #expect(readsByFolder[folderA, default: 0] == readsABeforeToggle)
+
+        tabs.select(tabA.id)
+        try await waitUntil { tabA.browser.entries.map(\.url.lastPathComponent) == [".secretA"] }
+    }
+
+    @Test func clipboardImageThumbnailsAndDimensionsReuseCachedEntries() throws {
+        let rep = try #require(NSBitmapImageRep(
+            bitmapDataPlanes: nil, pixelsWide: 4, pixelsHigh: 3, bitsPerSample: 8, samplesPerPixel: 4,
+            hasAlpha: true, isPlanar: false, colorSpaceName: .deviceRGB, bytesPerRow: 0, bitsPerPixel: 0
+        ))
+        let png = try #require(rep.representation(using: .png, properties: [:]))
+        let id = ClipboardHistory.Row.ID.recorded(UUID())
+        let first = try #require(ClipboardImage.thumbnail(png, id: id, maxPixels: 32))
+        let second = try #require(ClipboardImage.thumbnail(png, id: id, maxPixels: 32))
+        #expect(first === second)
+        #expect(ClipboardImage.dimensions(png, id: id) == "4 × 3")
+    }
+
+    @Test func doubleClickingOpensFoldersReliablyAcrossViewModesJitterAndGroupedRows() async throws {
+        let fixture = try TestWorkspace()
+        defer { fixture.cleanUp() }
+        let trash = try fixture.createFolder("Trash")
+        let alpha = try fixture.createFolder("Alpha")
+        _ = try fixture.createFolder("Beta")
+        let nested1 = alpha.appending(path: "Level1", directoryHint: .isDirectory)
+        let nested2 = nested1.appending(path: "Level2", directoryHint: .isDirectory)
+        let nested3 = nested2.appending(path: "Level3", directoryHint: .isDirectory)
+        try FileManager.default.createDirectory(at: nested3, withIntermediateDirectories: true)
+        let trashFolder = trash.appending(path: "TrashedFolder", directoryHint: .isDirectory)
+        try FileManager.default.createDirectory(at: trashFolder, withIntermediateDirectories: false)
+
+        let app = NSApplication.shared
+        let previousAppearance = app.appearance
+        defer { app.appearance = previousAppearance }
+        let settings = NotchSettings(defaults: fixture.defaults)
+        settings.startupFolder = .custom
+        settings.customFolder = fixture.directory.path
+        settings.hoverEnabled = false
+        settings.autoHide = false
+        settings.animation = .off
+        let board = NSPasteboard.withUniqueName()
+        defer { board.releaseGlobally() }
+        let clipboard = ClipboardHistory(pasteboard: board, defaults: fixture.defaults,
+                                         storageURL: fixture.directory.appending(path: "history.plist"))
+        let sidebar = SidebarLocations(defaults: fixture.defaults, trashDirectory: trash)
+        let tabs = BrowserTabs(initialDirectory: fixture.directory, settings: settings,
+                               clipboardHistory: clipboard, sidebar: sidebar)
+        let panel = NotchPanel(rootView: BrowserPanel(
+            tabs: tabs, settings: settings, quickLookSources: QuickLookSources(),
+            close: {}, openSettings: {}, confirmEmptyTrash: {}, onFileSelectionChange: {},
+            clipboardPaste: ClipboardPaste(history: clipboard, desktop: .live, folder: { nil }, dismissPanel: {}),
+            resizeHandle: PanelResizeHandle(begin: {}, update: { _ in }, end: {}),
+            onFileDragEnded: {}
+        ))
+        panel.setFrame(NSRect(x: 80, y: 80, width: 760, height: 420), display: false)
+        panel.animatedContent.fitExpandedPanel()
+        panel.orderFrontRegardless()
+        panel.makeKey()
+        tabs.setPanelVisible(true)
+        defer {
+            tabs.setPanelVisible(false)
+            panel.orderOut(nil)
+        }
+
+        func settle() async throws {
+            try await Task.sleep(for: .milliseconds(30))
+            panel.contentView?.layoutSubtreeIfNeeded()
+            panel.displayIfNeeded()
+        }
+
+        func findTarget(named name: String, in view: NSView) async throws -> FileDragTarget {
+            func scan(_ current: NSView) -> [FileDragTarget] {
+                var found: [FileDragTarget] = []
+                if let target = current as? FileDragTarget, !target.isHiddenOrHasHiddenAncestor, !target.visibleRect.isEmpty {
+                    found.append(target)
+                }
+                for subview in current.subviews { found.append(contentsOf: scan(subview)) }
+                return found
+            }
+            try await waitUntil {
+                panel.contentView?.layoutSubtreeIfNeeded()
+                panel.displayIfNeeded()
+                return scan(view).contains { $0.entry?.name == name }
+            }
+            return try #require(scan(view).first { $0.entry?.name == name })
+        }
+
+        var trackedQueue: [NSEvent] = []
+        panel.mouseTracking = NotchPanel.MouseTrackingSource(
+            isButtonDown: { false },
+            nextEvent: { mask, _, dequeue in
+                guard let index = trackedQueue.firstIndex(where: { mask.contains(NSEvent.EventTypeMask(type: $0.type)) }) else {
+                    return nil
+                }
+                return dequeue ? trackedQueue.remove(at: index) : trackedQueue[index]
+            }
+        )
+
+        func makeMouseEvent(_ type: NSEvent.EventType, at location: NSPoint, timestamp: TimeInterval,
+                            clickCount: Int, modifiers: NSEvent.ModifierFlags) throws -> NSEvent {
+            try #require(NSEvent.mouseEvent(
+                with: type, location: location, modifierFlags: modifiers, timestamp: timestamp,
+                windowNumber: panel.windowNumber, context: nil, eventNumber: clickCount,
+                clickCount: clickCount, pressure: type == .leftMouseUp ? 0 : 1
+            ))
+        }
+
+        func postDoubleClick(at point: NSPoint, jitter1: CGFloat = 0, jitter2: CGFloat = 0,
+                             modifiers: NSEvent.ModifierFlags = [], betweenClicks: (() -> Void)? = nil) throws {
+            let t0 = ProcessInfo.processInfo.systemUptime
+            let p1End = NSPoint(x: point.x + jitter1, y: point.y)
+            let down1 = try makeMouseEvent(.leftMouseDown, at: point, timestamp: t0, clickCount: 1, modifiers: modifiers)
+            let up1 = try makeMouseEvent(.leftMouseUp, at: p1End, timestamp: t0 + 0.015, clickCount: 1, modifiers: modifiers)
+            trackedQueue.removeAll()
+            if jitter1 != 0 {
+                trackedQueue.append(try makeMouseEvent(.leftMouseDragged, at: p1End, timestamp: t0 + 0.008, clickCount: 1, modifiers: modifiers))
+            }
+            trackedQueue.append(up1)
+            panel.sendEvent(down1)
+            let remaining = trackedQueue
+            trackedQueue.removeAll()
+            for queued in remaining { panel.sendEvent(queued) }
+
+            betweenClicks?()
+
+            let t1 = t0 + 0.045
+            let p2End = NSPoint(x: p1End.x + jitter2, y: p1End.y)
+            let down2 = try makeMouseEvent(.leftMouseDown, at: p1End, timestamp: t1, clickCount: 2, modifiers: modifiers)
+            let up2 = try makeMouseEvent(.leftMouseUp, at: p2End, timestamp: t1 + 0.015, clickCount: 2, modifiers: modifiers)
+            trackedQueue.removeAll()
+            panel.sendEvent(down2)
+            if jitter2 != 0 {
+                panel.sendEvent(try makeMouseEvent(.leftMouseDragged, at: p2End, timestamp: t1 + 0.008, clickCount: 2, modifiers: modifiers))
+            }
+            panel.sendEvent(up2)
+        }
+
+        let contentView = try #require(panel.contentView)
+
+        // 1. List, Icons, and Gallery modes open folders even with sub-threshold pointer jitter and icon load re-render.
+        for mode in [FileDisplayMode.list, .icons, .gallery] {
+            tabs.navigate(to: fixture.directory)
+            tabs.active.browser.setDisplayMode(mode)
+            try await waitUntil { tabs.active.browser.entries.count == 3 }
+            tabs.active.browser.selectItems([])
+            let target = try await findTarget(named: "Alpha", in: contentView)
+            let rect = target.convert(target.bounds, to: nil)
+            let clickPoint = NSPoint(x: rect.minX + min(28, rect.width / 2), y: rect.midY)
+
+            // Command-double-click only toggles selection and must not navigate.
+            try postDoubleClick(at: clickPoint, modifiers: .command)
+            #expect(tabs.active.browser.directory == fixture.directory.standardizedFileURL)
+
+            try postDoubleClick(at: clickPoint, jitter1: 2, jitter2: 2) {
+                tabs.active.browser.enableFileIcons()
+                contentView.layoutSubtreeIfNeeded()
+            }
+            #expect(tabs.active.browser.directory == alpha.standardizedFileURL)
+        }
+
+        // 2. Grouped Trash list opens a row even when double-clicking the trailing row area outside columns.
+        tabs.navigate(to: trash)
+        tabs.active.browser.setDisplayMode(.list)
+        try await waitUntil { tabs.active.browser.entries.count == 1 }
+        let trashTarget = try await findTarget(named: "TrashedFolder", in: contentView)
+        try await settle()
+        let table = try #require(panel.table(at: trashTarget.convert(NSPoint(x: 16, y: trashTarget.bounds.midY), to: nil)))
+        let trashRowIndex = (0..<table.numberOfRows).first { row in
+            table.rowView(atRow: row, makeIfNecessary: false)?.isGroupRowStyle == false
+        }
+        let rowIndex = try #require(trashRowIndex)
+        let rowView = try #require(table.rowView(atRow: rowIndex, makeIfNecessary: false))
+        let rowInWin = rowView.convert(rowView.bounds, to: nil)
+        let trailingRowPoint = NSPoint(x: rowInWin.maxX - 18, y: rowInWin.midY)
+        try postDoubleClick(at: trailingRowPoint)
+        #expect(tabs.active.browser.directory == trashFolder.standardizedFileURL)
+
+        // 3. Columns view opens a folder even when Click 1 reveals a deeper column and scrolls horizontally.
+        tabs.navigate(to: alpha)
+        tabs.active.browser.setDisplayMode(.columns)
+        try await waitUntil { tabs.active.browser.entries.count == 1 }
+        let level1ID = try #require(tabs.active.browser.entries.first?.id)
+        tabs.active.browser.selectColumnItems([level1ID], in: nil)
+        try await waitUntil { !tabs.active.browser.listing.entries(in: level1ID).isEmpty }
+        let level2ID = try #require(tabs.active.browser.listing.entries(in: level1ID).first?.id)
+        tabs.active.browser.selectColumnItems([level2ID], in: level1ID)
+        try await waitUntil { !tabs.active.browser.listing.entries(in: level2ID).isEmpty }
+        let nested3Target = try await findTarget(named: "Level3", in: contentView)
+        try await settle()
+        let nestedRect = nested3Target.convert(nested3Target.bounds, to: nil)
+        let columnPoint = NSPoint(x: nestedRect.minX + 32, y: nestedRect.midY)
+        try postDoubleClick(at: columnPoint, jitter2: 1.5)
+        #expect(tabs.active.browser.directory == nested3.standardizedFileURL)
+    }
+
+    @Test func preflightKeepsBundlesIntactAndAuthorizedHelperUnlocksNestedApps() throws {
+        let fixture = try TestWorkspace()
+        defer { fixture.cleanUp() }
+        let manager = FileManager.default
+        let trash = try fixture.createFolder("Trash")
+
+        // 1. An app with an unreadable subdirectory must remain intact if authorization is cancelled.
+        let bundle = trash.appending(path: "Partial.app")
+        let contents = bundle.appending(path: "Contents")
+        let plist = contents.appending(path: "Info.plist")
+        let blocked = bundle.appending(path: "Protected")
+        try manager.createDirectory(at: contents, withIntermediateDirectories: true)
+        try manager.createDirectory(at: blocked, withIntermediateDirectories: true)
+        let plistBytes = Data("intact".utf8)
+        try plistBytes.write(to: plist)
+        try Data().write(to: blocked.appending(path: "secret"))
+        try #require(chmod(blocked.path, 0o100) == 0)
+        defer { _ = chmod(blocked.path, 0o700) }
+
+        #expect(throws: LocalFileOperations.Failure.self) {
+            try LocalFileOperations.emptyTrash(at: trash) { _ in throw CocoaError(.userCancelled) }
+        }
+        #expect(try Data(contentsOf: plist) == plistBytes)
+        try #require(chmod(blocked.path, 0o700) == 0)
+        try LocalFileOperations.emptyTrash(at: trash)
+        #expect(try manager.contentsOfDirectory(atPath: trash.path).isEmpty)
+
+        // 2. A folder containing both a protected subfolder and a locked .app cleans up via authorized helper.
+        let parentFolder = trash.appending(path: "OldApps")
+        let nestedApp = parentFolder.appending(path: "Nested.app")
+        let nestedResources = nestedApp.appending(path: "Contents/Resources")
+        let nestedIcon = nestedResources.appending(path: "Icon.icns")
+        let protectedSubfolder = parentFolder.appending(path: "Protected")
+        try manager.createDirectory(at: nestedResources, withIntermediateDirectories: true)
+        try manager.createDirectory(at: protectedSubfolder, withIntermediateDirectories: true)
+        try Data([7]).write(to: nestedIcon)
+        try Data([9]).write(to: protectedSubfolder.appending(path: "item"))
+        for url in [nestedIcon, nestedResources, nestedApp] {
+            try #require(chflags(url.path, UInt32(UF_IMMUTABLE)) == 0)
+        }
+        try #require(chmod(protectedSubfolder.path, 0o100) == 0)
+        defer {
+            _ = chmod(protectedSubfolder.path, 0o700)
+            for url in [nestedApp, nestedResources, nestedIcon] { _ = chflags(url.path, 0) }
+        }
+
+        func runHelper(_ request: TrashRemovalRequest) throws -> [TrashRemovalRequest.RemovalFailure] {
+            let command = try #require(request.commands.first)
+            let process = Process(), output = Pipe()
+            process.executableURL = URL(filePath: "/bin/sh")
+            process.arguments = ["-c", command]
+            process.standardOutput = output
+            try process.run()
+            let data = output.fileHandleForReading.readDataToEndOfFile()
+            process.waitUntilExit()
+            try #require(process.terminationStatus == 0)
+            return try JSONDecoder().decode([TrashRemovalRequest.RemovalFailure].self, from: data)
+        }
+
+        try LocalFileOperations.emptyTrash(at: trash) { request in
+            // Preflight aborted before deleting Nested.app when Protected failed.
+            #expect(manager.fileExists(atPath: nestedIcon.path))
+            try #require(chmod(protectedSubfolder.path, 0o700) == 0)
+
+            let outside = fixture.directory.appending(path: "OutsideKeep")
+            let sharedLink = nestedResources.appending(path: "Shared")
+            try Data([55]).write(to: outside)
+            try #require(chflags(nestedResources.path, 0) == 0)
+            try manager.linkItem(at: outside, to: sharedLink)
+            try #require(chflags(nestedResources.path, UInt32(UF_IMMUTABLE)) == 0)
+            try #require(chflags(outside.path, UInt32(UF_IMMUTABLE)) == 0)
+            defer { _ = chflags(outside.path, 0) }
+
+            #expect(try !runHelper(request).isEmpty)
+            var outsideInfo = stat()
+            #expect(lstat(outside.path, &outsideInfo) == 0 && outsideInfo.st_flags & UInt32(UF_IMMUTABLE) != 0)
+            try #require(chflags(outside.path, 0) == 0)
+
+            #expect(try runHelper(request).isEmpty)
+            #expect(try Data(contentsOf: outside) == Data([55]))
+        }
+        #expect(try manager.contentsOfDirectory(atPath: trash.path).isEmpty)
+    }
+
+    @Test func failedAppInstallCleansReadOnlyStagingAndLockedCopiesSupportUndoRedo() throws {
+        let fixture = try TestWorkspace()
+        defer { fixture.cleanUp() }
+        let manager = FileManager.default
+
+        // 1. Failed app install with read-only and locked contents leaves no .notchfinder-install-* directory.
+        let dmgMount = try fixture.createFolder("Mounted")
+        let applications = try fixture.createFolder("Applications")
+        let sourceApp = dmgMount.appending(path: "Sample.app")
+        let macosDir = sourceApp.appending(path: "Contents/MacOS")
+        let roResources = sourceApp.appending(path: "Contents/Resources")
+        let unreadSecret = sourceApp.appending(path: "Contents/Unreadable.dat")
+        try manager.createDirectory(at: macosDir, withIntermediateDirectories: true)
+        try manager.createDirectory(at: roResources, withIntermediateDirectories: true)
+        let executable = macosDir.appending(path: "Sample")
+        try Data("#!/bin/sh\n".utf8).write(to: executable)
+        try #require(chmod(executable.path, 0o755) == 0)
+        let infoPlist = """
+        <?xml version="1.0" encoding="UTF-8"?>
+        <!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+        <plist version="1.0"><dict>
+            <key>CFBundleExecutable</key><string>Sample</string>
+            <key>CFBundleIdentifier</key><string>local.sample.app</string>
+        </dict></plist>
+        """
+        try Data(infoPlist.utf8).write(to: sourceApp.appending(path: "Contents/Info.plist"))
+        let lockedAsset = roResources.appending(path: "Asset.dat")
+        try Data([1, 2, 3]).write(to: lockedAsset)
+        try #require(chflags(lockedAsset.path, UInt32(UF_IMMUTABLE)) == 0)
+        try #require(chmod(roResources.path, 0o555) == 0)
+        try Data("secret".utf8).write(to: unreadSecret)
+        try #require(chmod(unreadSecret.path, 0) == 0)
+        defer {
+            _ = chmod(unreadSecret.path, 0o600)
+            _ = chmod(roResources.path, 0o755)
+            _ = chflags(lockedAsset.path, 0)
+        }
+        if !manager.isReadableFile(atPath: unreadSecret.path) {
+            #expect(throws: Error.self) {
+                _ = try DiskImageInstall.install(sourceApp, into: applications, cleanup: false)
+            }
+            #expect(try manager.contentsOfDirectory(atPath: applications.path).isEmpty)
+        }
+
+        // Also verify cleanup when publication collides with a dangling symlink in Applications.
+        try #require(chmod(unreadSecret.path, 0o600) == 0)
+        let dangling = applications.appending(path: "Sample.app")
+        try manager.createSymbolicLink(atPath: dangling.path, withDestinationPath: "missing-target")
+        #expect(throws: Error.self) {
+            _ = try DiskImageInstall.install(sourceApp, into: applications, cleanup: false)
+        }
+        #expect(try manager.contentsOfDirectory(atPath: applications.path) == ["Sample.app"])
+        try manager.removeItem(at: dangling)
+
+        // 2. Copying a locked file supports Undo and Redo while preserving UF_IMMUTABLE.
+        let isolatedTrash = try fixture.createFolder("IsolatedTrash")
+        let sourceLocked = fixture.directory.appending(path: "LockedCopy.txt")
+        let targetFolder = try fixture.createFolder("Target")
+        try Data("locked-payload".utf8).write(to: sourceLocked)
+        try #require(chflags(sourceLocked.path, UInt32(UF_IMMUTABLE)) == 0)
+        defer { _ = chflags(sourceLocked.path, 0) }
+
+        let copiedURL = try #require(LocalFileOperations.copy([sourceLocked], into: targetFolder).first?.item)
+        let copyReversal = FileReversal.removeNewItem(copiedURL, location: .isolated(isolatedTrash))
+        var trashedURL: URL?
+        defer {
+            _ = chflags(copiedURL.path, 0)
+            if let trashedURL { _ = chflags(trashedURL.path, 0) }
+        }
+        let undoStep = try copyReversal.reverse()
+        trashedURL = undoStep.item
+        #expect(undoStep.item.deletingLastPathComponent().path == isolatedTrash.path)
+        #expect(!manager.fileExists(atPath: copiedURL.path))
+        var trashedStat = stat()
+        try #require(lstat(undoStep.item.path, &trashedStat) == 0)
+        #expect(trashedStat.st_flags & UInt32(UF_IMMUTABLE) != 0)
+
+        let redoStep = try undoStep.reverse()
+        trashedURL = nil
+        #expect(try Data(contentsOf: copiedURL) == Data("locked-payload".utf8))
+        var restoredStat = stat()
+        try #require(lstat(copiedURL.path, &restoredStat) == 0)
+        #expect(restoredStat.st_flags & UInt32(UF_IMMUTABLE) != 0)
+
+        let undoAgain = try redoStep.reverse()
+        trashedURL = undoAgain.item
+        #expect(!manager.fileExists(atPath: copiedURL.path))
+    }
+
+    @Test func fileIconCacheInvalidatesModifiedEntriesAndResizeGripTracksLanguage() throws {
+        let url = URL(filePath: "/tmp/notchfinder-icon-cache-\(UUID().uuidString)")
+        let t0 = Date(timeIntervalSinceReferenceDate: 1_000)
+        let t1 = Date(timeIntervalSinceReferenceDate: 2_000)
+        let folderEntry = FileEntry(url: url, name: "Item", isFolder: true, isSymbolicLink: false,
+                                    fileKind: .folder, fileSize: -1, modified: t0, added: t0)
+        let fileEntry = FileEntry(url: url, name: "Item", isFolder: false, isSymbolicLink: false,
+                                  fileKind: .file, fileSize: 12, modified: t0, added: t0)
+        let updatedFileEntry = FileEntry(url: url, name: "Item", isFolder: false, isSymbolicLink: false,
+                                         fileKind: .file, fileSize: 12, modified: t1, added: t0)
+
+        var loads = 0
+        func load(_ entry: FileEntry) -> NSImage {
+            FileIconCache.image(for: entry) { _ in
+                loads += 1
+                return NSImage(size: NSSize(width: loads, height: loads))
+            }
+        }
+
+        let firstFolder = load(folderEntry)
+        #expect(load(folderEntry) === firstFolder)
+        #expect(loads == 1)
+
+        let firstFile = load(fileEntry)
+        #expect(firstFile !== firstFolder)
+        #expect(loads == 2)
+
+        let updatedFile = load(updatedFileEntry)
+        #expect(updatedFile !== firstFile)
+        #expect(loads == 3)
+
+        var handle = PanelResizeHandle(begin: {}, update: { _ in }, end: {},
+                                       toolTipText: "Drag to resize", accessibilityLabelText: "Resize window")
+        let host = NSHostingView(rootView: handle)
+        host.layoutSubtreeIfNeeded()
+        func findGrip(in view: NSView) -> PanelResizeHandle.Grip? {
+            if let grip = view as? PanelResizeHandle.Grip { return grip }
+            return view.subviews.lazy.compactMap(findGrip(in:)).first
+        }
+        let grip = try #require(findGrip(in: host))
+        #expect(grip.toolTip == "Drag to resize")
+        #expect(grip.accessibilityLabel() == "Resize window")
+
+        handle.toolTipText = "ドラッグしてサイズ変更"
+        handle.accessibilityLabelText = "ウインドウのサイズを変更"
+        host.rootView = handle
+        host.layoutSubtreeIfNeeded()
+        #expect(grip.toolTip == "ドラッグしてサイズ変更")
+        #expect(grip.accessibilityLabel() == "ウインドウのサイズを変更")
     }
 
     private func writeText(_ text: String, to board: NSPasteboard, hiddenType: String? = nil) throws {

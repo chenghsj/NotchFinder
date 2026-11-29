@@ -29,6 +29,12 @@ final class AppUpdates {
         updater.isBusy && !settings.updateReadyToInstall
     }
 
+    func stopForUninstall() {
+        stop()
+        // A staged automatic update must be discarded before quitting, or Sparkle reinstalls the app.
+        automaticUpdates.setEnabled(false)
+    }
+
     func checkManually() {
         if settings.updateReadyToInstall {
             automaticUpdates.installNow()

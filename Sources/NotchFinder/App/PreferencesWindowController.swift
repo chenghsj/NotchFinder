@@ -8,13 +8,17 @@ final class PreferencesWindowController: NSObject, NSWindowDelegate {
     private let settings: NotchSettings
     private let controller: NotchController
     private let updates: AppUpdates
+    private let uninstall: () throws -> Void
+    var onWindowDidLeaveForeground: (() -> Void)?
     private var preferredContentSize = NSSize(width: 680, height: 460)
 
-    init(settings: NotchSettings, shortcuts: PanelShortcuts, controller: NotchController, updates: AppUpdates) {
+    init(settings: NotchSettings, shortcuts: PanelShortcuts, controller: NotchController, updates: AppUpdates,
+         uninstall: @escaping () throws -> Void) {
         self.settings = settings
         self.shortcuts = shortcuts
         self.controller = controller
         self.updates = updates
+        self.uninstall = uninstall
         super.init()
         settings.interfaceSizeDidChange = { [weak self] in self?.resizeForInterfaceSize() }
     }
@@ -28,7 +32,8 @@ final class PreferencesWindowController: NSObject, NSWindowDelegate {
         if window == nil {
             let view = PreferencesView(settings: settings, shortcuts: shortcuts, tabs: controller.tabs,
                                        clipboardHistory: controller.clipboardHistory, updates: updates,
-                                       restoreSize: controller.restoreDefaultSize, saveSize: controller.savePreferredSize)
+                                       restoreSize: controller.restoreDefaultSize, saveSize: controller.savePreferredSize,
+                                       uninstall: uninstall)
             let window = PreferencesWindow(contentViewController: NSHostingController(rootView: view))
             window.styleMask = [.titled, .closable, .miniaturizable, .resizable]
             window.isReleasedWhenClosed = false
@@ -109,10 +114,13 @@ final class PreferencesWindowController: NSObject, NSWindowDelegate {
     func windowWillClose(_ notification: Notification) {
         shortcuts.cancelRecording()
         controller.setForegroundPreferencesWindow(nil)
+        window?.orderOut(nil)
+        onWindowDidLeaveForeground?()
     }
 
     func windowDidMiniaturize(_ notification: Notification) {
         controller.setForegroundPreferencesWindow(nil)
+        onWindowDidLeaveForeground?()
     }
 
     func windowDidDeminiaturize(_ notification: Notification) {

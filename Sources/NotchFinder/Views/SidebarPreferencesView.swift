@@ -4,6 +4,9 @@ import SwiftUI
 struct SidebarPreferencesView: View {
     @Bindable var settings: NotchSettings
     @Bindable var locations: SidebarLocations
+    @State private var newTagName = ""
+    @State private var newTagColor: FinderTagColor = .red
+    @State private var tagError: String?
 
     var body: some View {
         Form {
@@ -33,6 +36,27 @@ struct SidebarPreferencesView: View {
                     Label(L10n.text("顯示 Finder 標籤"), systemImage: "tag")
                 }
                 .toggleStyle(.checkbox)
+
+                ForEach(locations.allTags) { tag in
+                    tagRow(tag)
+                }
+
+                VStack(alignment: .leading, spacing: 6) {
+                    HStack(spacing: 8) {
+                        TagColorPalettePicker(selection: $newTagColor, dotSize: 12)
+                        TextField(L10n.text("新增標籤…"), text: $newTagName)
+                            .textFieldStyle(.roundedBorder)
+                            .onSubmit(addTag)
+                        Button(L10n.text("新增"), action: addTag)
+                            .disabled(newTagName.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty)
+                    }
+                    if let tagError {
+                        Text(tagError)
+                            .font(.caption)
+                            .foregroundStyle(.red)
+                    }
+                }
+                .padding(.top, 2)
             }
             Section(L10n.text("工具")) {
                 Toggle(isOn: $settings.showsClipboardInSidebar) {
@@ -42,6 +66,53 @@ struct SidebarPreferencesView: View {
             }
         }
         .formStyle(.grouped)
+    }
+
+    private func tagRow(_ tag: FileTag) -> some View {
+        HStack(spacing: 8) {
+            Toggle(isOn: Binding(
+                get: { locations.isTagVisible(tag.name) },
+                set: { locations.setTagVisible($0, for: tag.name) }
+            )) {
+                HStack(spacing: 7) {
+                    TagColorDot(color: tag.color, size: max(10, settings.interfaceSize.panelIcon - 4))
+                    Text(tag.name)
+                }
+            }
+            .toggleStyle(.checkbox)
+            .disabled(!locations.showsTags)
+
+            Spacer(minLength: 8)
+
+            Menu {
+                Menu(L10n.text("標籤顏色")) {
+                    TagColorMenuButtons(selected: tag.color) { option in
+                        locations.setTagColor(option, for: tag.name)
+                    }
+                }
+                Divider()
+                Button(L10n.text("刪除標籤"), role: .destructive) {
+                    locations.deleteTag(tag.name)
+                }
+            } label: {
+                Image(systemName: "ellipsis.circle")
+                    .foregroundStyle(.secondary)
+            }
+            .menuStyle(.borderlessButton)
+            .fixedSize()
+            .accessibilityLabel(L10n.text("設定標籤"))
+        }
+    }
+
+    private func addTag() {
+        tagError = nil
+        do {
+            _ = try locations.upsertTag(named: newTagName, color: newTagColor)
+            if !locations.showsTags { locations.showsTags = true }
+            newTagName = ""
+        } catch {
+            tagError = error.localizedDescription
+        }
     }
 
     private func locationToggle(_ location: BrowserLocation) -> some View {

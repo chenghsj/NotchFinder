@@ -97,8 +97,10 @@ final class BrowserContentRefresh {
     }
 
     func setIncludesHidden(_ value: Bool) {
+        guard includeHidden != value else { return }
         includeHidden = value
-        reload()
+        hasLoaded = false
+        if active { reload() }
     }
 
     func reload(quietly: Bool = false) {

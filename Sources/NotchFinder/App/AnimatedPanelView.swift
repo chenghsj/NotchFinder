@@ -49,10 +49,12 @@ final class AnimatedPanelView: NSView {
 
     var collapsedCenterX: CGFloat?
     var collapsedWidth: CGFloat = 116
+    var onPointerHover: (() -> Void)?
 
     private let hostingView: NSHostingView<BrowserPanel>
     private let materialView = NSVisualEffectView()
     private let revealMask = CALayer()
+    private var trackingArea: NSTrackingArea?
     private var renderedFrame: Frame?
     private var motion: Motion?
     private var tick: CADisplayLink?
@@ -95,6 +97,30 @@ final class AnimatedPanelView: NSView {
         super.layout()
         materialView.frame = bounds
         hostingView.frame = expandedBounds
+    }
+
+    override func updateTrackingAreas() {
+        super.updateTrackingAreas()
+        if trackingArea == nil {
+            let area = NSTrackingArea(
+                rect: .zero,
+                options: [.mouseEnteredAndExited, .activeAlways, .inVisibleRect],
+                owner: self,
+                userInfo: nil
+            )
+            addTrackingArea(area)
+            trackingArea = area
+        }
+    }
+
+    override func mouseEntered(with event: NSEvent) {
+        super.mouseEntered(with: event)
+        onPointerHover?()
+    }
+
+    override func mouseExited(with event: NSEvent) {
+        super.mouseExited(with: event)
+        onPointerHover?()
     }
 
     override func viewDidChangeEffectiveAppearance() {

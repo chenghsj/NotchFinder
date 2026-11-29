@@ -10,8 +10,8 @@ PROJECT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
 BUILD_DIR="${NOTCH_FINDER_BUILD_DIR:-$PROJECT_DIR}"
 CONFIGURATION="${NOTCH_FINDER_BUILD_CONFIGURATION:-debug}"
 SIGNING_IDENTITY="${NOTCH_FINDER_SIGNING_IDENTITY:-}"
-APP_VERSION="${NOTCH_FINDER_VERSION:-0.1.3}"
-BUILD_NUMBER="${NOTCH_FINDER_BUILD_NUMBER:-4}"
+APP_VERSION="${NOTCH_FINDER_VERSION:-0.1.4}"
+BUILD_NUMBER="${NOTCH_FINDER_BUILD_NUMBER:-5}"
 UPDATE_FEED="https://raw.githubusercontent.com/chenghsj/NotchFinder/main/updates/preview.xml"
 UPDATE_PUBLIC_KEY="$(cat "$PROJECT_DIR/updates/preview-public-key.txt")"
 APP_BUNDLE="$BUILD_DIR/dist/$APP_NAME.app"
@@ -182,6 +182,9 @@ cat > "$APP_BUNDLE/Contents/Info.plist" <<PLIST
   <key>CFBundleVersion</key><string>$BUILD_NUMBER</string>
   <key>LSMinimumSystemVersion</key><string>$MACOS_MIN_VERSION</string>
   <key>LSUIElement</key><true/>
+  <key>NSAppBundlesUsageDescription</key><string>Notch Finder needs permission to delete apps when you empty the Trash.</string>
+  <key>NSAppleEventsUsageDescription</key><string>Notch Finder needs permission to ask Finder to empty protected items in the Trash.</string>
+  <key>NSHumanReadableCopyright</key><string>© 2026 chenghsj</string>
   <key>NSPrincipalClass</key><string>NSApplication</string>
   <key>SUFeedURL</key><string>$UPDATE_FEED</string>
   <key>SUPublicEDKey</key><string>$UPDATE_PUBLIC_KEY</string>
@@ -223,7 +226,15 @@ open_app() {
 }
 
 run_test_app() {
-  local open_args=(-n --env "NOTCH_FINDER_TEST_DATA_DIR=$TEST_DIR/data" "$APP_BUNDLE")
+  local open_args=(-n --env "NOTCH_FINDER_TEST_DATA_DIR=$TEST_DIR/data")
+  if [[ "${NOTCH_FINDER_TEST_ISOLATE_TRASH:-0}" == "1" ]]; then
+    export NOTCH_FINDER_TEST_TRASH_DIR="$TEST_DIR/Trash"
+    # Uninstall removes data. Keep the test Trash outside it and retain the fixture path.
+    mkdir -p "$TEST_DIR/data" "$NOTCH_FINDER_TEST_TRASH_DIR"
+    ln -s ../Trash "$TEST_DIR/data/Trash"
+    open_args+=(--env "NOTCH_FINDER_TEST_ISOLATE_TRASH=1" --env "NOTCH_FINDER_TEST_TRASH_DIR=$NOTCH_FINDER_TEST_TRASH_DIR")
+  fi
+  open_args+=("$APP_BUNDLE")
   if [[ "$TEST_SETTINGS" == true ]]; then
     open_args+=(--args --settings)
   fi

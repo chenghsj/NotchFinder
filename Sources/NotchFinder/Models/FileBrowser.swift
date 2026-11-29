@@ -2,46 +2,6 @@ import AppKit
 import Observation
 import UniformTypeIdentifiers
 
-struct FileEntry: Identifiable, Equatable, Sendable {
-    enum FileKind: Equatable, Sendable {
-        case folder, file, systemDescription(String)
-
-        var title: String {
-            switch self {
-            case .folder: L10n.text("資料夾")
-            case .file: L10n.text("檔案")
-            case .systemDescription(let description): description
-            }
-        }
-    }
-
-    let url: URL
-    let name: String
-    let isFolder: Bool
-    let isSymbolicLink: Bool
-    let fileKind: FileKind
-    let fileSize: Int64
-    let modified: Date
-    let added: Date
-    var lastUsed = Date.distantPast
-
-    var id: URL { url }
-    var kind: String { fileKind.title }
-    var canExpand: Bool { isFolder && !isSymbolicLink }
-}
-
-enum BrowserEdit: Equatable {
-    case createFolder, rename(URL), goToFolder
-
-    var title: String {
-        switch self {
-        case .createFolder: L10n.text("新增資料夾")
-        case .rename: L10n.text("重新命名")
-        case .goToFolder: L10n.text("前往資料夾")
-        }
-    }
-}
-
 @MainActor
 @Observable
 final class FileBrowser {
@@ -50,7 +10,7 @@ final class FileBrowser {
 
         var preferenceKey: String {
             switch self {
-            case .folder(let folder): "folder:\(folder.standardizedFileURL.path)"
+            case .folder(let folder): "folder:\(FileBrowser.canonicalFolderPath(folder))"
             case .recentItems: "recents"
             case .tag(let name): "tag:\(name)"
             }
@@ -63,28 +23,81 @@ final class FileBrowser {
             case .tag(let name): .tag(name)
             }
         }
+
+        static func == (lhs: Self, rhs: Self) -> Bool {
+            switch (lhs, rhs) {
+            case (.folder(let first), .folder(let second)):
+                FileBrowser.canonicalFolderPath(first) == FileBrowser.canonicalFolderPath(second)
+            case (.recentItems, .recentItems):
+                true
+            case (.tag(let first), .tag(let second)):
+                first == second
+            default:
+                false
+            }
+        }
+
+        func hash(into hasher: inout Hasher) {
+            switch self {
+            case .folder(let folder):
+                hasher.combine(0)
+                hasher.combine(FileBrowser.canonicalFolderPath(folder))
+            case .recentItems:
+                hasher.combine(1)
+            case .tag(let name):
+                hasher.combine(2)
+                hasher.combine(name)
+            }
+        }
     }
 
-    private static let dateGroupedPaths = Set(
-        [FileManager.SearchPathDirectory.downloadsDirectory, .trashDirectory].compactMap { directory in
-            FileManager.default.urls(for: directory, in: .userDomainMask).first?.standardizedFileURL.path
-        }
-    )
+    nonisolated static func canonicalFolderPath(_ url: URL) -> String {
+        url.standardizedFileURL.path
+    }
+
+    nonisolated static func canonicalFolderURL(_ url: URL) -> URL {
+        URL(fileURLWithPath: canonicalFolderPath(url), isDirectory: true)
+    }
+
+    struct InfoRequest: Identifiable, Equatable, Sendable {
+        let id = UUID()
+        let urls: [URL]
+    }
+
+    struct CompatibleApplication: Identifiable, Equatable {
+        let url: URL
+        let name: String
+        let isDefault: Bool
+        var id: URL { url }
+    }
+
+    private struct ListingCacheKey: Equatable {
+        let revision: UInt64
+        let displayMode: FileDisplayMode
+        let fileSort: FileSort
+        let foldersFirst: Bool
+        let groupsByAddedDate: Bool
+        let isLoading: Bool
+        let loadingFolders: Set<URL>
+        let locale: Locale
+    }
+
+    private static let downloadsPath = URL.downloadsDirectory.standardizedFileURL.path
 
     let sidebar: SidebarLocations
     @ObservationIgnored private let defaults: UserDefaults
     @ObservationIgnored private let settings: NotchSettings
-    @ObservationIgnored private let fileHistory: FileOperationHistory
-    private(set) var destination: Destination
+    @ObservationIgnored let fileHistory: FileOperationHistory
+    private(set) var destination: Destination { didSet { listingRevision &+= 1 } }
     private(set) var displayMode: FileDisplayMode
     @ObservationIgnored private var installedApplicationsFolder: URL?
     private var lastFolder: URL
-    private(set) var entries: [FileEntry] = []
-    private(set) var expandedFolders: [URL: [FileEntry]] = [:]
-    private var inlineExpansions: Set<URL> = []
+    private(set) var entries: [FileEntry] = [] { didSet { listingRevision &+= 1 } }
+    private(set) var expandedFolders: [URL: [FileEntry]] = [:] { didSet { listingRevision &+= 1 } }
+    private var inlineExpansions: Set<URL> = [] { didSet { listingRevision &+= 1 } }
     private(set) var inlineCollapseChange = 0
-    private(set) var columnPath: [URL] = []
-    private(set) var activeColumn: URL?
+    private(set) var columnPath: [URL] = [] { didSet { listingRevision &+= 1 } }
+    private(set) var activeColumn: URL? { didSet { listingRevision &+= 1 } }
     private(set) var isLoading = false
     private(set) var readError: String?
     private var localError: String?
@@ -92,21 +105,33 @@ final class FileBrowser {
         get { localError ?? (showsTrash ? fileHistory.trashFailure?.message : nil) }
         set { localError = newValue }
     }
+    var trashProgress: FileOperationHistory.TrashProgress? { fileHistory.trashProgress }
     var trashRecovery: TrashRemovalRequest? { fileHistory.trashFailure?.request }
     private(set) var fileIconsEnabled = false
     private(set) var showsHidden: Bool
     private(set) var editing: BrowserEdit?
+    var inspectedItems: InfoRequest?
     var isUpdatingFiles: Bool { fileHistory.isRunning }
     @ObservationIgnored var onDirectoryChange: (() -> Void)?
     @ObservationIgnored var onPreview: (([FileEntry]) -> Void)?
+    @ObservationIgnored var onConfirmDeleteImmediately: ((Set<URL>) -> Void)?
     private(set) var selection: Set<URL> = []
     var filter = "" {
         didSet {
-            if filter != oldValue { pruneExpandedFolders() }
+            if filter != oldValue {
+                listingRevision &+= 1
+                pruneExpandedFolders()
+            }
         }
     }
     var editText = ""
-    private var tableSort: (preferred: FileSort, grouped: Bool, order: [KeyPathComparator<FileEntry>])?
+    var editTagColor: FinderTagColor = .red
+    private var tableSort: (preferred: FileSort, grouped: Bool, order: [KeyPathComparator<FileEntry>])? {
+        didSet { listingRevision &+= 1 }
+    }
+    private var listingRevision: UInt64 = 0
+    @ObservationIgnored private var cachedListing: (key: ListingCacheKey, value: FileListing)?
+    @ObservationIgnored private(set) var openGeneration: UInt64 = 0
 
     private var backHistory: [Destination] = []
     private var forwardHistory: [Destination] = []
@@ -128,11 +153,11 @@ final class FileBrowser {
         self.fileHistory = fileHistory
         let manager = FileManager.default
         let home = manager.homeDirectoryForCurrentUser.standardizedFileURL
-        let folder = initialDirectory ?? home
+        let folder = Self.canonicalFolderURL(initialDirectory ?? home)
         destination = .folder(folder)
         displayMode = settings.displayMode(for: .folder(folder))
         lastFolder = folder
-        showsHidden = defaults.bool(forKey: "showsHiddenItems")
+        showsHidden = settings.showsHiddenItems
     }
 
     var directory: URL { lastFolder }
@@ -169,15 +194,43 @@ final class FileBrowser {
         return entries.filter { entry in
             if entry.name.localizedStandardContains(query) { return true }
             let filename = entry.url.lastPathComponent
-            return filename != entry.name && filename.localizedStandardContains(query)
+            if filename != entry.name && filename.localizedStandardContains(query) { return true }
+            return entry.tags.contains { $0.name.localizedStandardContains(query) }
         }
     }
 
-    var listing: FileListing { FileListing(browser: self, settings: settings) }
+    var listing: FileListing {
+        let currentMode = settings.displayMode(for: destination)
+        let key = ListingCacheKey(
+            revision: listingRevision,
+            displayMode: currentMode,
+            fileSort: settings.fileSort,
+            foldersFirst: settings.foldersFirst,
+            groupsByAddedDate: groupsFilesByAddedDate,
+            isLoading: isLoading,
+            loadingFolders: currentMode == .columns ? contentRefresh.loadingFolders : [],
+            locale: L10n.locale
+        )
+        if let cachedListing, cachedListing.key == key {
+            return cachedListing.value
+        }
+        let computed = FileListing(browser: self, settings: settings)
+        cachedListing = (key, computed)
+        return computed
+    }
 
     func setDisplayMode(_ mode: FileDisplayMode) {
         settings.setDisplayMode(mode, for: destination)
         filePresentationDidChange()
+    }
+
+    func selectSort(_ sort: FileSort) {
+        tableSort = nil
+        if settings.fileSort != sort {
+            settings.fileSort = sort
+        } else {
+            filePresentationDidChange()
+        }
     }
 
     func filePresentationDidChange() {
@@ -235,7 +288,7 @@ final class FileBrowser {
 
     var groupsFilesByAddedDate: Bool {
         guard settings.groupsByAddedDate, case .folder(let folder) = destination else { return false }
-        return Self.dateGroupedPaths.contains(folder.standardizedFileURL.path)
+        return showsTrash || folder.standardizedFileURL.path == Self.downloadsPath
     }
 
     var tableSortOrder: [KeyPathComparator<FileEntry>] {
@@ -295,6 +348,11 @@ final class FileBrowser {
     }
 
     func setShowsHidden(_ value: Bool) {
+        applyShowsHidden(value)
+        settings.showsHiddenItems = value
+    }
+
+    func applyShowsHidden(_ value: Bool) {
         guard showsHidden != value else { return }
         showsHidden = value
         defaults.set(value, forKey: "showsHiddenItems")
@@ -302,14 +360,15 @@ final class FileBrowser {
     }
 
     func navigate(to destination: URL) {
-        navigate(to: .folder(destination.standardizedFileURL))
+        navigate(to: .folder(Self.canonicalFolderURL(destination)))
     }
 
     func volumeDidUnmount(at volume: URL) {
-        let root = volume.standardizedFileURL.path
+        let root = Self.canonicalFolderPath(volume)
         guard root != "/" else { return }
         func belongsToVolume(_ folder: URL) -> Bool {
-            folder.path == root || folder.path.hasPrefix(root + "/")
+            let path = Self.canonicalFolderPath(folder)
+            return path == root || path.hasPrefix(root + "/")
         }
         func isUnavailable(_ target: Destination) -> Bool {
             guard case .folder(let folder) = target else { return false }
@@ -318,16 +377,18 @@ final class FileBrowser {
         backHistory.removeAll(where: isUnavailable)
         forwardHistory.removeAll(where: isUnavailable)
 
-        guard belongsToVolume(directory) else { return }
-        let home = FileManager.default.homeDirectoryForCurrentUser.standardizedFileURL
-        let fallback = belongsToVolume(home) ? URL(fileURLWithPath: "/", isDirectory: true) : home
-        if !isBrowsingFolder {
-            lastFolder = fallback
-            onDirectoryChange?()
-            contentRefresh.reload(quietly: true)
-        } else {
-            load(.folder(fallback))
+        if belongsToVolume(directory) {
+            let home = FileManager.default.homeDirectoryForCurrentUser.standardizedFileURL
+            let fallback = Self.canonicalFolderURL(belongsToVolume(home) ? URL(fileURLWithPath: "/", isDirectory: true) : home)
+            if !isBrowsingFolder {
+                lastFolder = fallback
+                onDirectoryChange?()
+                contentRefresh.reload(quietly: true)
+            } else {
+                load(.folder(fallback))
+            }
         }
+        compactHistory()
     }
 
     func showRecentItems() {
@@ -351,15 +412,45 @@ final class FileBrowser {
     }
 
     func goBack() {
-        guard let previous = backHistory.popLast() else { return }
-        forwardHistory.append(destination)
-        load(previous)
+        stepHistory(from: &backHistory, into: &forwardHistory)
     }
 
     func goForward() {
-        guard let next = forwardHistory.popLast() else { return }
-        backHistory.append(destination)
-        load(next)
+        stepHistory(from: &forwardHistory, into: &backHistory)
+    }
+
+    private func stepHistory(from source: inout [Destination], into opposite: inout [Destination]) {
+        while let candidate = source.popLast() {
+            guard candidate != destination, isReachable(candidate) else { continue }
+            if isReachable(destination), opposite.last != destination {
+                opposite.append(destination)
+            }
+            load(candidate)
+            return
+        }
+    }
+
+    private func isReachable(_ target: Destination) -> Bool {
+        guard case .folder(let folder) = target else { return true }
+        var isDirectory: ObjCBool = false
+        return FileManager.default.fileExists(atPath: folder.path, isDirectory: &isDirectory) && isDirectory.boolValue
+    }
+
+    private func compactHistory() {
+        backHistory = Self.deduplicatedHistory(backHistory, excludingCurrent: destination)
+        forwardHistory = Self.deduplicatedHistory(forwardHistory, excludingCurrent: destination)
+    }
+
+    private static func deduplicatedHistory(_ items: [Destination], excludingCurrent current: Destination) -> [Destination] {
+        var result: [Destination] = []
+        result.reserveCapacity(items.count)
+        for item in items where result.last != item {
+            result.append(item)
+        }
+        while result.last == current {
+            result.removeLast()
+        }
+        return result
     }
 
     func goUp() {
@@ -367,6 +458,7 @@ final class FileBrowser {
     }
 
     func open(_ entry: FileEntry) {
+        recordOpen()
         if entry.isFolder {
             navigate(to: entry.url)
         } else {
@@ -376,7 +468,9 @@ final class FileBrowser {
 
     func openItems(_ items: Set<URL>) {
         let chosen = entries(matching: items)
+        guard !chosen.isEmpty else { return }
         if chosen.count == 1, let item = chosen.first { open(item); return }
+        recordOpen()
         for item in chosen where !NSWorkspace.shared.open(item.url) {
             openError = L10n.text("無法開啟「%@」", String(describing: item.name))
         }
@@ -387,152 +481,46 @@ final class FileBrowser {
         if !entries.isEmpty { onPreview?(entries) }
     }
 
+    func showInfo(_ items: Set<URL> = []) {
+        let chosen = urls(for: items)
+        if !chosen.isEmpty {
+            inspectedItems = InfoRequest(urls: chosen)
+        } else if isBrowsingFolder {
+            inspectedItems = InfoRequest(urls: [directory])
+        }
+    }
+
+    func dismissInfo() {
+        inspectedItems = nil
+    }
+
     func setContentActive(_ active: Bool, revalidation: BrowserContentRefresh.Revalidation) {
         if active {
-            showsHidden = defaults.bool(forKey: "showsHiddenItems")
+            let currentHidden = defaults.bool(forKey: "showsHiddenItems")
+            if settings.showsHiddenItems != currentHidden { settings.showsHiddenItems = currentHidden }
+            showsHidden = settings.showsHiddenItems
             openError = nil
         }
         contentRefresh.setActive(active, includeHidden: showsHidden, revalidation: revalidation)
         if active { _ = visitInstalledApplicationsFolder() }
     }
 
-    func revealInFinder(_ items: Set<URL>) {
-        let chosen = urls(for: items)
-        if !chosen.isEmpty { NSWorkspace.shared.activateFileViewerSelecting(chosen) }
-    }
-
-    func copyItems(_ items: Set<URL>) {
-        let chosen = urls(for: items)
-        guard !chosen.isEmpty else { return }
-        let pasteboard = NSPasteboard.general
-        pasteboard.clearContents()
-        _ = pasteboard.writeObjects(chosen.map { $0 as NSURL })
-    }
-
-    func copyPaths(_ items: Set<URL>) {
-        let chosen = urls(for: items)
-        guard !chosen.isEmpty else { return }
-        let pasteboard = NSPasteboard.general
-        pasteboard.clearContents()
-        _ = pasteboard.setString(chosen.map(\.path).joined(separator: "\n"), forType: .string)
-    }
-
-    func pasteItems(cleanupInstaller: Bool = false) {
-        guard isBrowsingFolder else { return }
-        pasteItems(ClipboardContents.fileURLs(from: .general), cleanupInstaller: cleanupInstaller)
-    }
-
-    func pasteItems(_ sources: [URL], cleanupInstaller: Bool) {
-        guard isBrowsingFolder else { return }
-        guard !sources.isEmpty else { openError = L10n.text("剪貼簿裡沒有檔案"); return }
-        let folder = directory
-        if cleanupInstaller, sources.count == 1, let app = sources.first,
-           folder.resolvingSymlinksInPath().path == DiskImageInstall.applicationsDirectory.resolvingSymlinksInPath().path,
-           DiskImageInstall.canInstall(app) {
-            installApplication(app, cleanupInstaller: true)
-            return
-        }
-        updateFiles { try LocalFileOperations.copy(sources, into: folder) }
-    }
-
-    enum DropDestination: Equatable, Sendable {
-        case folder(URL)
-        case trash
-    }
-
-    func acceptFileDrop(into destination: DropDestination, copies: Bool,
-                        load: (@escaping @MainActor ([URL]) -> Void) -> Void) -> Bool {
-        guard let execute = fileHistory.reserve(from: self) else { return false }
-        load { [fileHistory] urls in
-            execute {
-                guard !urls.isEmpty else { return .files(L10n.text("無法讀取拖放的檔案")) }
-                return .files(await fileHistory.perform {
-                    switch destination {
-                    case .folder(let folder): try LocalFileOperations.drop(urls, into: folder, copies: copies)
-                    case .trash: try LocalFileOperations.trash(urls)
-                    }
-                })
-            }
-        }
-        return true
-    }
-
-    func installSelectedApplication(_ app: URL, cleanupInstaller: Bool) {
-        guard !entries(matching: [app]).isEmpty else { return }
-        installApplication(app, cleanupInstaller: cleanupInstaller)
-    }
-
-    private func installApplication(_ app: URL, cleanupInstaller: Bool) {
-        let origin = destination
-        let applications = DiskImageInstall.applicationsDirectory
-        runFileOperation { [fileHistory] in
-            do {
-                let outcome = try await Task.detached(priority: .userInitiated) {
-                    try DiskImageInstall.install(app, into: applications, cleanup: cleanupInstaller)
-                }.value
-                fileHistory.record(outcome.reversals)
-                return .installed(from: origin, into: applications, warning: outcome.warning)
-            } catch {
-                return .files(error.localizedDescription)
-            }
-        }
-    }
-
-    func compressItems(_ items: Set<URL>) {
-        let chosen = urls(for: items)
-        guard !chosen.isEmpty else { return }
-        updateFiles { try LocalFileOperations.compress(chosen) }
-    }
-
-    func trashItems(_ items: Set<URL>) {
-        let chosen = urls(for: items)
-        guard !chosen.isEmpty else { return }
-        updateFiles { try LocalFileOperations.trash(chosen) }
-    }
-
-    func emptyTrash(retrying request: TrashRemovalRequest? = nil,
-                    authorize: @escaping @Sendable (TrashRemovalRequest) throws -> Void = { try $0.removeWithAdministratorPrivileges() }) {
-        guard let directory = sidebar.trashDirectory else { return }
-        runFileOperation {
-            do {
-                try await Task.detached(priority: .userInitiated) {
-                    try LocalFileOperations.emptyTrash(at: directory, retrying: request, authorize: authorize)
-                }.value
-                return .emptiedTrash(nil, nil)
-            } catch let error as LocalFileOperations.Failure {
-                return .emptiedTrash(error.localizedDescription, error.trashRecovery)
-            } catch {
-                return .emptiedTrash(error.localizedDescription, nil)
-            }
-        }
-    }
-
-    func revealRemainingTrashItems() {
-        guard let request = trashRecovery else { return }
-        do {
-            let urls = try request.remainingItems().map { request.directory.appendingPathComponent($0.name, isDirectory: false) }
-            if urls.isEmpty { fileHistory.clearTrashFailure(); reload() }
-            else { NSWorkspace.shared.activateFileViewerSelecting(urls) }
-        } catch {
-            fileHistory.clearTrashFailure()
-            reload()
-            openError = error.localizedDescription
-        }
-    }
-
-    func replayFileOperation(_ direction: FileOperationHistory.Direction) {
-        guard fileHistory.canReplay(direction) else { return }
-        runFileOperation { [fileHistory] in .files(await fileHistory.replay(direction)) }
-    }
-
     func beginEditing(_ request: BrowserEdit) {
         guard !isUpdatingFiles, request != .createFolder || isBrowsingFolder else { return }
         switch request {
-        case .createFolder: editText = L10n.text("未命名資料夾")
+        case .createFolder:
+            editText = L10n.text("未命名資料夾")
         case .rename(let item):
             guard !entries(matching: [item]).isEmpty else { return }
             editText = item.lastPathComponent
-        case .goToFolder: editText = directory.path
+        case .goToFolder:
+            editText = directory.path
+        case .createTag:
+            editText = ""
+            editTagColor = .red
+        case .renameTag(let name):
+            editText = name
+            editTagColor = sidebar.tag(named: name).color
         }
         editing = request
     }
@@ -542,10 +530,21 @@ final class FileBrowser {
     func commitEditing() {
         guard let editing else { return }
         let input = editText
+        let tagColor = editTagColor
         let folder = directory
-        if editing != .goToFolder, (try? LocalFileOperations.checkedName(input)) == nil {
-            openError = L10n.text("請輸入有效的名稱")
-            return
+        switch editing {
+        case .createFolder, .rename:
+            if (try? LocalFileOperations.checkedName(input)) == nil {
+                openError = L10n.text("請輸入有效的名稱")
+                return
+            }
+        case .createTag, .renameTag:
+            if (try? FinderTags.checkedTagName(input)) == nil {
+                openError = L10n.text("請輸入有效的標籤名稱")
+                return
+            }
+        case .goToFolder:
+            break
         }
         self.editing = nil
         switch editing {
@@ -557,28 +556,82 @@ final class FileBrowser {
             let path = (input.trimmingCharacters(in: .whitespacesAndNewlines) as NSString).expandingTildeInPath
             guard !path.isEmpty else { return }
             navigate(to: URL(fileURLWithPath: path, isDirectory: true, relativeTo: folder).absoluteURL)
+        case .createTag(let items):
+            do {
+                let created = try sidebar.upsertTag(named: input, color: tagColor)
+                if !sidebar.showsTags { sidebar.showsTags = true }
+                let chosen = urls(for: items)
+                guard !chosen.isEmpty else {
+                    refreshTagColors()
+                    return
+                }
+                let fallbackColors = sidebar.tagColorsByName
+                updateFiles { try LocalFileOperations.addTag(created, to: chosen, fallbackColors: fallbackColors) }
+            } catch {
+                openError = error.localizedDescription
+            }
+        case .renameTag(let oldName):
+            do {
+                let localCandidates = entries.map(\.url) + expandedFolders.values.flatMap { $0.map(\.url) }
+                var renamed = try sidebar.renameTag(oldName, to: input)
+                sidebar.setTagColor(tagColor, for: renamed.name)
+                renamed.color = tagColor
+                if renamed.name != oldName {
+                    renameTagInHistory(from: oldName, to: renamed.name)
+                }
+                let updatedTag = renamed
+                updateTaggedFiles(named: oldName, localCandidates: localCandidates) { targets, fallbackColors in
+                    try LocalFileOperations.replaceTag(named: oldName, with: updatedTag, on: targets, fallbackColors: fallbackColors)
+                }
+            } catch {
+                openError = error.localizedDescription
+            }
         }
     }
 
-    private func urls(for items: Set<URL>) -> [URL] {
+    func recordOpen() {
+        openGeneration &+= 1
+    }
+
+    func urls(for items: Set<URL>) -> [URL] {
         entries(matching: items).map(\.url)
     }
 
-    private func updateFiles(operation: @escaping @Sendable () throws -> [FileReversal]) {
-        runFileOperation { [fileHistory] in .files(await fileHistory.perform(operation)) }
+    func refreshTagColors() {
+        entries = resolveTagColors(entries)
+        for (folder, children) in expandedFolders {
+            expandedFolders[folder] = resolveTagColors(children)
+        }
     }
 
-    private func runFileOperation(_ operation: @escaping FileOperationHistory.Operation) {
-        fileHistory.reserve(from: self)?(operation)
+    func removeTagFromHistory(_ tagName: String) {
+        backHistory.removeAll { $0 == .tag(tagName) }
+        forwardHistory.removeAll { $0 == .tag(tagName) }
+        if destination == .tag(tagName) {
+            load(.folder(lastFolder))
+        }
+        compactHistory()
+    }
+
+    func renameTagInHistory(from oldName: String, to newName: String) {
+        let updated = Destination.tag(newName)
+        backHistory = backHistory.map { $0 == .tag(oldName) ? updated : $0 }
+        forwardHistory = forwardHistory.map { $0 == .tag(oldName) ? updated : $0 }
+        if destination == .tag(oldName) {
+            load(updated)
+        }
+        compactHistory()
     }
 
     func revealAfterInstall(from source: Destination, into applications: URL) {
+        let folder = Self.canonicalFolderURL(applications)
         // Only the initiating tab should navigate, even if installation finished while it was hidden.
-        if destination == source && source != .folder(applications) { installedApplicationsFolder = applications }
+        if destination == source && source != .folder(folder) { installedApplicationsFolder = folder }
     }
 
     private func visitInstalledApplicationsFolder() -> Bool {
         guard let folder = installedApplicationsFolder else { return false }
+        installedApplicationsFolder = nil
         navigate(to: folder)
         return true
     }
@@ -603,7 +656,8 @@ final class FileBrowser {
         case .root(let result):
             switch result {
             case .success(let files):
-                if entries != files { entries = files }
+                let resolved = resolveTagColors(files)
+                if entries != resolved { entries = resolved }
                 readError = nil
                 if showsTrash, let request = trashRecovery,
                    (try? request.remainingItems().isEmpty) == true { fileHistory.clearTrashFailure() }
@@ -616,7 +670,7 @@ final class FileBrowser {
         case .folder(let folder, let result):
             switch result {
             case .success(let children):
-                expandedFolders[folder] = children
+                expandedFolders[folder] = resolveTagColors(children)
             case .failure(let error):
                 expandedFolders[folder] = nil
                 inlineExpansions.remove(folder)
@@ -655,6 +709,22 @@ final class FileBrowser {
         if !selection.isEmpty { selectItems(selection) }
     }
 
+    private func resolveTagColors(_ files: [FileEntry]) -> [FileEntry] {
+        let overrides = sidebar.tagColorsByName
+        guard !overrides.isEmpty else { return files }
+        return files.map { entry in
+            guard !entry.tags.isEmpty else { return entry }
+            let updatedTags = entry.tags.map { tag -> FileTag in
+                guard let configured = overrides[tag.name], configured != tag.color else { return tag }
+                return FileTag(name: tag.name, color: configured)
+            }
+            guard updatedTags != entry.tags else { return entry }
+            var copy = entry
+            copy.tags = updatedTags
+            return copy
+        }
+    }
+
     func enableFileIcons() {
         if !fileIconsEnabled { fileIconsEnabled = true }
     }
@@ -672,6 +742,7 @@ final class FileBrowser {
         activeColumn = nil
         pruneExpandedFolders()
         editing = nil
+        inspectedItems = nil
         filter = ""
         contentRefresh.navigate(to: target)
         onDirectoryChange?()
@@ -699,7 +770,7 @@ final class FileBrowser {
     private nonisolated static func read(_ folder: URL, includeHidden: Bool) throws -> [FileEntry] {
         let keys: Set<URLResourceKey> = [.isDirectoryKey, .isPackageKey, .isRegularFileKey, .isSymbolicLinkKey,
                                         .isAliasFileKey, .hasHiddenExtensionKey, .fileSizeKey,
-                                        .contentModificationDateKey, .addedToDirectoryDateKey]
+                                        .contentModificationDateKey, .addedToDirectoryDateKey, .tagNamesKey]
         let urls = try FileManager.default.contentsOfDirectory(
             at: folder, includingPropertiesForKeys: Array(keys), options: includeHidden ? [] : [.skipsHiddenFiles]
         )
@@ -735,6 +806,8 @@ final class FileBrowser {
             } else {
                 name = (try? url.resourceValues(forKeys: [.localizedNameKey]).localizedName) ?? filename
             }
+            let tagNames = values?.tagNames ?? []
+            let fileTags = tagNames.isEmpty ? [] : FinderTags.readFileTags(at: url, knownNames: tagNames)
             return FileEntry(
                 url: url,
                 name: name,
@@ -743,7 +816,8 @@ final class FileBrowser {
                 fileKind: kind,
                 fileSize: isFolder ? -1 : Int64(values?.fileSize ?? -1),
                 modified: values?.contentModificationDate ?? .distantPast,
-                added: values?.addedToDirectoryDate ?? .distantPast
+                added: values?.addedToDirectoryDate ?? .distantPast,
+                tags: fileTags
             )
         }
         return files.sorted { first, second in

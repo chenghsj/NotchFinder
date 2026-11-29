@@ -140,26 +140,28 @@ struct ClipboardContentsView: View {
 
     private func historyList(_ visibleRows: [ClipboardHistory.Row], selected: ClipboardHistory.Row) -> some View {
         let calendar = Calendar.current
-        let groups = Dictionary(grouping: visibleRows) { calendar.startOfDay(for: $0.copiedAt) }
+        let pinnedRows = visibleRows.filter(\.isPinned)
+        let unpinnedRows = visibleRows.filter { !$0.isPinned }
+        let groups = Dictionary(grouping: unpinnedRows) { calendar.startOfDay(for: $0.copiedAt) }
         return List(selection: Binding(get: { selected.id as ClipboardHistory.Row.ID? }, set: { selectedID = $0 })) {
+            if !pinnedRows.isEmpty {
+                Section {
+                    ForEach(pinnedRows) { row in
+                        historyRow(row)
+                    }
+                } header: {
+                    Text(L10n.text("已釘選"))
+                }
+            }
             ForEach(groups.keys.sorted(by: >), id: \.self) { day in
                 Section {
                     ForEach(groups[day, default: []]) { row in
-                        HStack(spacing: 8) {
-                            thumbnail(row.contents)
-                                .frame(width: thumbnailSide, height: thumbnailSide)
-                                .accessibilityHidden(true)
-                            Text(row.contents.title)
-                                .lineLimit(1)
-                                .truncationMode(.tail)
-                        }
-                        .frame(minHeight: max(interfaceSize.row.height, thumbnailSide + 4))
-                        .tag(row.id)
+                        historyRow(row)
                     }
                 } header: {
                     if calendar.isDateInToday(day) { Text(L10n.text("今天")) }
                     else if calendar.isDateInYesterday(day) { Text(L10n.text("昨天")) }
-                    else { Text(day, format: .dateTime.year().month().day()) }
+                    else { Text(day.formatted(.dateTime.year().month().day().locale(L10n.locale))) }
                 }
             }
         }
@@ -170,6 +172,20 @@ struct ClipboardContentsView: View {
                         .disabled(!destination.isAvailable)
                 }
                 Button(L10n.text("複製")) { clipboardPaste.copy(row) }
+                if history.canPin(row) || history.canDelete(row) {
+                    Divider()
+                }
+                if history.canPin(row) {
+                    Button(row.isPinned ? L10n.text("取消釘選") : L10n.text("釘選"),
+                           systemImage: row.isPinned ? "pin.slash" : "pin") {
+                        history.togglePin(row)
+                    }
+                }
+                if history.canDelete(row) {
+                    Button(L10n.text("刪除"), systemImage: "trash", role: .destructive) {
+                        history.delete(row)
+                    }
+                }
             }
         } primaryAction: { ids in
             if let row = visibleRows.first(where: { ids.contains($0.id) }) {
@@ -181,22 +197,47 @@ struct ClipboardContentsView: View {
             use(selected)
             return .handled
         }
+        .onDeleteCommand {
+            if history.canDelete(selected) {
+                history.delete(selected)
+            }
+        }
         .listStyle(.sidebar)
         .scrollContentBackground(.hidden)
         .background(.primary.opacity(0.035))
         .accessibilityLabel(L10n.text("剪貼簿項目"))
     }
 
+    private func historyRow(_ row: ClipboardHistory.Row) -> some View {
+        HStack(spacing: 8) {
+            thumbnail(row)
+                .frame(width: thumbnailSide, height: thumbnailSide)
+                .accessibilityHidden(true)
+            Text(row.contents.title)
+                .lineLimit(1)
+                .truncationMode(.tail)
+            if row.isPinned {
+                Spacer(minLength: 0)
+                Image(systemName: "pin.fill")
+                    .font(.system(size: max(9, interfaceSize.panelText - 3)))
+                    .foregroundStyle(.secondary)
+                    .accessibilityLabel(L10n.text("已釘選"))
+            }
+        }
+        .frame(minHeight: max(interfaceSize.row.height, thumbnailSide + 4))
+        .tag(row.id)
+    }
+
     @ViewBuilder
-    private func thumbnail(_ contents: ClipboardContents) -> some View {
-        if case .image(_, let data) = contents,
-           let image = ClipboardImage.thumbnail(data, maxPixels: Int(thumbnailSide * 2)) {
+    private func thumbnail(_ row: ClipboardHistory.Row) -> some View {
+        if case .image(_, let data) = row.contents,
+           let image = ClipboardImage.thumbnail(data, id: row.id, maxPixels: Int(thumbnailSide * 2)) {
             Image(decorative: image, scale: 2)
                 .resizable()
                 .scaledToFit()
                 .clipShape(.rect(cornerRadius: 4))
         } else {
-            Image(systemName: contents.symbol)
+            Image(systemName: row.contents.symbol)
                 .font(.system(size: interfaceSize.row.icon))
                 .foregroundStyle(.secondary)
         }
@@ -210,6 +251,25 @@ struct ClipboardContentsView: View {
     private func previewActions(for row: ClipboardHistory.Row) -> some View {
         VStack(alignment: .trailing, spacing: 5) {
             HStack(spacing: 8) {
+                if history.canPin(row) {
+                    let pinTitle = row.isPinned ? L10n.text("取消釘選") : L10n.text("釘選")
+                    Button(pinTitle, systemImage: row.isPinned ? "pin.slash" : "pin") {
+                        history.togglePin(row)
+                    }
+                    .labelStyle(.iconOnly)
+                    .help(pinTitle)
+                }
+
+                if history.canDelete(row) {
+                    Button(L10n.text("刪除"), systemImage: "trash", role: .destructive) {
+                        history.delete(row)
+                    }
+                    .labelStyle(.iconOnly)
+                    .help(L10n.text("刪除"))
+                }
+
+                Spacer(minLength: 0)
+
                 Button(L10n.text("複製"), systemImage: "doc.on.doc") { clipboardPaste.copy(row) }
                     .fixedSize()
 
@@ -244,7 +304,7 @@ struct ClipboardContentsView: View {
 
     private func footer(count: Int) -> some View {
         HStack(spacing: 9) {
-            Text(L10n.text("%@ 個項目", String(describing: count)))
+            Text(L10n.text("%@ 個項目", count.formatted(.number.locale(L10n.locale))))
                 .foregroundStyle(.secondary)
             Spacer(minLength: 0)
         }
@@ -335,15 +395,15 @@ private struct ClipboardItemPreview: View {
                             info(L10n.text("大小"), size)
                         case .image(_, let data):
                             info(L10n.text("種類"), L10n.text("圖片"))
-                            if let dimensions = ClipboardImage.dimensions(data) { info(L10n.text("尺寸"), dimensions) }
+                            if let dimensions = ClipboardImage.dimensions(data, id: row.id) { info(L10n.text("尺寸"), dimensions) }
                             info(L10n.text("大小"), size)
                         case .files(let urls):
                             info(L10n.text("種類"), L10n.text("檔案"))
-                            info(L10n.text("項目數量"), urls.count.formatted())
+                            info(L10n.text("項目數量"), urls.count.formatted(.number.locale(L10n.locale)))
                         case .empty:
                             EmptyView()
                         }
-                        info(L10n.text("複製時間"), row.copiedAt.formatted(date: .abbreviated, time: .shortened))
+                        info(L10n.text("複製時間"), row.copiedAt.formatted(Date.FormatStyle(date: .abbreviated, time: .shortened, locale: L10n.locale)))
                     }
                     .font(.system(size: textSize - 1))
                     .padding(8)
@@ -372,7 +432,7 @@ private struct ClipboardItemPreview: View {
                 }
             }
         case .image(_, let data):
-            if let image = ClipboardImage.thumbnail(data, maxPixels: 1000) {
+            if let image = ClipboardImage.thumbnail(data, id: row.id, maxPixels: 1000) {
                 // A legacy scrollbar narrows the image. Reserve its height using the full pane
                 // so showing the scrollbar cannot shrink the document enough to hide it again.
                 let width = max(0, paneWidth - 2 * contentPadding)
@@ -393,7 +453,7 @@ private struct ClipboardItemPreview: View {
     }
 
     private var size: String {
-        ByteCountFormatter.string(fromByteCount: Int64(row.contents.byteCount), countStyle: .file)
+        Int64(row.contents.byteCount).formatted(.byteCount(style: .file).locale(L10n.locale))
     }
 
     private func info(_ label: String, _ value: String) -> some View {
@@ -405,22 +465,49 @@ private struct ClipboardItemPreview: View {
     }
 }
 
-private enum ClipboardImage {
-    static func thumbnail(_ data: Data, maxPixels: Int) -> CGImage? {
-        guard let source = source(data) else { return nil }
-        return CGImageSourceCreateThumbnailAtIndex(source, 0, [
-            kCGImageSourceCreateThumbnailFromImageAlways: true,
-            kCGImageSourceCreateThumbnailWithTransform: true,
-            kCGImageSourceThumbnailMaxPixelSize: maxPixels
-        ] as CFDictionary)
+enum ClipboardImage {
+    private final class CachedImage {
+        let image: CGImage
+        init(_ image: CGImage) { self.image = image }
     }
 
-    static func dimensions(_ data: Data) -> String? {
+    nonisolated(unsafe) private static let thumbnails: NSCache<NSString, CachedImage> = {
+        let cache = NSCache<NSString, CachedImage>()
+        cache.countLimit = 96
+        cache.totalCostLimit = 32 * 1024 * 1024
+        return cache
+    }()
+
+    nonisolated(unsafe) private static let dimensionsCache: NSCache<NSString, NSString> = {
+        let cache = NSCache<NSString, NSString>()
+        cache.countLimit = 128
+        return cache
+    }()
+
+    static func thumbnail(_ data: Data, id: ClipboardHistory.Row.ID, maxPixels: Int) -> CGImage? {
+        let key = "\(id.cacheKey):\(maxPixels)" as NSString
+        if let cached = thumbnails.object(forKey: key) { return cached.image }
+        guard let source = source(data),
+              let image = CGImageSourceCreateThumbnailAtIndex(source, 0, [
+                  kCGImageSourceCreateThumbnailFromImageAlways: true,
+                  kCGImageSourceCreateThumbnailWithTransform: true,
+                  kCGImageSourceThumbnailMaxPixelSize: maxPixels
+              ] as CFDictionary) else { return nil }
+        let cost = max(1, image.bytesPerRow * image.height)
+        thumbnails.setObject(CachedImage(image), forKey: key, cost: cost)
+        return image
+    }
+
+    static func dimensions(_ data: Data, id: ClipboardHistory.Row.ID) -> String? {
+        let key = id.cacheKey as NSString
+        if let cached = dimensionsCache.object(forKey: key) { return cached as String }
         guard let source = source(data),
               let properties = CGImageSourceCopyPropertiesAtIndex(source, 0, nil) as? [CFString: Any],
               let width = properties[kCGImagePropertyPixelWidth] as? Int,
               let height = properties[kCGImagePropertyPixelHeight] as? Int else { return nil }
-        return "\(width) × \(height)"
+        let text = "\(width) × \(height)"
+        dimensionsCache.setObject(text as NSString, forKey: key)
+        return text
     }
 
     private static func source(_ data: Data) -> CGImageSource? {

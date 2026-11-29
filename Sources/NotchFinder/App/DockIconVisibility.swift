@@ -1,71 +1,112 @@
 import AppKit
 
 @MainActor
-func configureDockIconVisibility(settings: NotchSettings, application: NSApplication) {
-    let focusRestore = DockFocusRestore()
-    let applyVisibility: (Bool) -> Void = { [weak application] visible in
-        focusRestore.cancel()
-        let policy: NSApplication.ActivationPolicy = visible ? .regular : .accessory
-        guard let application, application.activationPolicy() != policy else { return }
+final class DockIconVisibility {
+    @MainActor
+    struct Environment {
+        var currentPolicy: @MainActor () -> NSApplication.ActivationPolicy
+        var setPolicy: @MainActor (NSApplication.ActivationPolicy) -> Bool
+        var isApplicationActive: @MainActor () -> Bool
+        var isPreferencesVisible: @MainActor () -> Bool
+        var notificationCenter: NotificationCenter
+        var notificationObject: AnyObject?
 
-        if policy == .accessory, application.isActive, let keyWindow = application.keyWindow {
-            focusRestore.watchDeactivation(of: application, window: keyWindow)
-        }
-        if !application.setActivationPolicy(policy) { focusRestore.cancel() }
-    }
-
-    applyVisibility(settings.showsDockIcon)
-    settings.dockIconVisibilityDidChange = applyVisibility
-}
-
-@MainActor
-private final class DockFocusRestore {
-    private var observer: NSObjectProtocol?
-    private var pendingTask: Task<Void, Never>?
-
-    func watchDeactivation(of application: NSApplication, window: NSWindow) {
-        observer = NotificationCenter.default.addObserver(
-            forName: NSApplication.didResignActiveNotification, object: application, queue: .main
-        ) { [weak self, weak application, weak window] _ in
-            MainActor.assumeIsolated { self?.restoreAfterTransition(application: application, window: window) }
-        }
-
-        // Stop listening after the activation-policy transition.
-        pendingTask = Task { [weak self] in
-            do { try await Task.sleep(for: .milliseconds(200)) }
-            catch { return }
-            self?.cancel()
+        static func live(
+            application: NSApplication,
+            isPreferencesVisible: @escaping @MainActor () -> Bool
+        ) -> Self {
+            Self(
+                currentPolicy: { application.activationPolicy() },
+                setPolicy: { application.setActivationPolicy($0) },
+                isApplicationActive: { application.isActive },
+                isPreferencesVisible: isPreferencesVisible,
+                notificationCenter: .default,
+                notificationObject: application
+            )
         }
     }
 
-    private func restoreAfterTransition(application: NSApplication?, window: NSWindow?) {
-        cancel()
-        pendingTask = Task { [weak application, weak window] in
-            // Let the Dock finish the policy change before asking Launch Services to return focus.
-            do { try await Task.sleep(for: .milliseconds(100)) }
-            catch { return }
-            guard let application, let window, application.activationPolicy() == .accessory,
-                  window.isVisible, !window.isMiniaturized,
-                  application.keyWindow == nil || application.keyWindow === window else { return }
-            // A Launch Services activation can return focus after AppKit makes the app an accessory.
-            let configuration = NSWorkspace.OpenConfiguration()
-            configuration.activates = true
-            configuration.createsNewApplicationInstance = false
-            configuration.addsToRecentItems = false
-            configuration.promptsUserIfNeeded = false
-            guard let running = try? await NSWorkspace.shared.openApplication(
-                at: Bundle.main.bundleURL, configuration: configuration
-            ), !Task.isCancelled, running.processIdentifier == ProcessInfo.processInfo.processIdentifier,
-                application.activationPolicy() == .accessory, window.isVisible, !window.isMiniaturized,
-                application.keyWindow == nil || application.keyWindow === window else { return }
-            window.makeKeyAndOrderFront(nil)
+    private let settings: NotchSettings
+    private let environment: Environment
+    private let notificationCenter: NotificationCenter
+    nonisolated(unsafe) private var resignActiveObserver: NSObjectProtocol?
+    private(set) var hasPendingAccessoryHide = false
+
+    init(settings: NotchSettings, environment: Environment) {
+        self.settings = settings
+        self.environment = environment
+        self.notificationCenter = environment.notificationCenter
+        applyVisibility(settings.showsDockIcon)
+        settings.dockIconVisibilityDidChange = { [weak self] visible in
+            self?.applyVisibility(visible)
         }
     }
 
-    func cancel() {
-        if let observer { NotificationCenter.default.removeObserver(observer) }
-        observer = nil
-        pendingTask?.cancel()
-        pendingTask = nil
+    convenience init(
+        settings: NotchSettings,
+        application: NSApplication,
+        isPreferencesVisible: @escaping @MainActor () -> Bool
+    ) {
+        self.init(
+            settings: settings,
+            environment: .live(application: application, isPreferencesVisible: isPreferencesVisible)
+        )
+    }
+
+    deinit {
+        if let resignActiveObserver {
+            notificationCenter.removeObserver(resignActiveObserver)
+        }
+    }
+
+    func applyVisibility(_ visible: Bool) {
+        if visible {
+            clearPendingAccessoryHide()
+            if environment.currentPolicy() != .regular {
+                _ = environment.setPolicy(.regular)
+            }
+            return
+        }
+
+        guard environment.currentPolicy() != .accessory else {
+            clearPendingAccessoryHide()
+            return
+        }
+
+        if environment.isApplicationActive() && environment.isPreferencesVisible() {
+            deferAccessoryHideUntilLeavingPreferences()
+        } else {
+            clearPendingAccessoryHide()
+            _ = environment.setPolicy(.accessory)
+        }
+    }
+
+    func flushPendingAccessoryHide() {
+        guard hasPendingAccessoryHide else { return }
+        clearPendingAccessoryHide()
+        guard !settings.showsDockIcon, environment.currentPolicy() != .accessory else { return }
+        _ = environment.setPolicy(.accessory)
+    }
+
+    private func deferAccessoryHideUntilLeavingPreferences() {
+        hasPendingAccessoryHide = true
+        guard resignActiveObserver == nil else { return }
+        resignActiveObserver = environment.notificationCenter.addObserver(
+            forName: NSApplication.didResignActiveNotification,
+            object: environment.notificationObject,
+            queue: .main
+        ) { [weak self] _ in
+            MainActor.assumeIsolated {
+                self?.flushPendingAccessoryHide()
+            }
+        }
+    }
+
+    private func clearPendingAccessoryHide() {
+        hasPendingAccessoryHide = false
+        if let resignActiveObserver {
+            environment.notificationCenter.removeObserver(resignActiveObserver)
+            self.resignActiveObserver = nil
+        }
     }
 }

@@ -78,7 +78,7 @@ struct FileList: View {
                        })
             .background {
                 if let stripe { NativeFileRowBackground(stripe: stripe) }
-                FileDragSource(entry: entry, entries: listing.entries, browser: browser, didEnd: onFileDragEnded,
+                FileDragSource(entry: entry, browser: browser, didEnd: onFileDragEnded,
                                selectOnPress: { browser.selectItems([entry.id]) })
             }
             .padding(.vertical, Self.cellVerticalPadding)
@@ -123,7 +123,7 @@ struct FileList: View {
             .width(min: 130, ideal: 180)
             .customizationID("name")
             TableColumn(L10n.text("大小"), value: \.fileSize) { entry in
-                Text(entry.fileSize < 0 ? "—" : ByteCountFormatter.string(fromByteCount: entry.fileSize, countStyle: .file))
+                Text(entry.fileSize < 0 ? "—" : entry.fileSize.formatted(.byteCount(style: .file).locale(L10n.locale)))
                     .monospacedDigit()
                     .font(settings.panelFont(size: settings.interfaceSize.panelText))
                     .foregroundStyle(grouped ? Color.secondary : Color.primary)
@@ -141,7 +141,7 @@ struct FileList: View {
             .customizationID("kind")
             TableColumn(date.title, value: date.key) { entry in
                 let value = entry[keyPath: date.key]
-                Text(value == .distantPast ? "—" : value.formatted(date: .numeric, time: date.showsTime ? .shortened : .omitted))
+                Text(value == .distantPast ? "—" : value.formatted(Date.FormatStyle(date: .numeric, time: date.showsTime ? .shortened : .omitted, locale: L10n.locale)))
                     .lineLimit(1)
                     .font(settings.panelFont(size: settings.interfaceSize.panelText))
                     .foregroundStyle(grouped ? Color.secondary : Color.primary)
@@ -186,8 +186,7 @@ struct FileList: View {
             .contextMenu(forSelectionType: URL.self) { items in
                 FileCommands(browser: browser, items: items, cleanupInstaller: settings.cleansDiskImageAfterInstall)
             } primaryAction: { items in
-                if let panel = NSApp.currentEvent?.window as? NotchPanel,
-                   panel.isReselectingDismissedFolder(items) { return }
+                if NotchPanel.current?.shouldIgnorePrimaryAction(for: items) == true { return }
                 browser.openItems(items)
             }
     }
@@ -386,6 +385,10 @@ private struct FileRow: View {
                     .font(.system(size: interfaceSize.panelText, design: fontDesign))
                     .lineLimit(1)
                     .truncationMode(.middle)
+                if !entry.tags.isEmpty {
+                    Spacer(minLength: 4)
+                    FileTagDots(tags: entry.tags, size: max(8, interfaceSize.panelText - 4))
+                }
             }
             .help(entry.name)
         }
@@ -694,43 +697,6 @@ struct FileDisclosureHitArea: NSViewRepresentable {
             tick = nil
             rowsAreReady = nil
             onRowsDrawn = nil
-        }
-    }
-}
-
-struct BrowserFileIcon: View {
-    let entry: FileEntry
-    let side: CGFloat
-    let loadsFileIcon: Bool
-    var thumbnail: NSImage? = nil
-    @Environment(\.quickLookSources) private var quickLookSources
-    @State private var fileIcon: NSImage?
-
-    var body: some View {
-        Group {
-            if let image = thumbnail ?? fileIcon {
-                Image(nsImage: image)
-                    .resizable()
-                    .aspectRatio(contentMode: .fit)
-            } else {
-                Image(systemName: entry.isFolder ? "folder.fill" : "doc")
-                    .resizable()
-                    .aspectRatio(contentMode: .fit)
-                    .foregroundStyle(entry.isFolder ? Color.accentColor : .secondary)
-            }
-        }
-        .frame(width: side, height: side)
-        .background {
-            if let quickLookSources {
-                QuickLookSource(url: entry.url, sources: quickLookSources)
-                    .frame(width: side, height: side)
-                    .allowsHitTesting(false)
-            }
-        }
-        .accessibilityHidden(true)
-        .task(id: loadsFileIcon ? entry.url : nil) {
-            guard loadsFileIcon, fileIcon == nil else { return }
-            fileIcon = NSWorkspace.shared.icon(forFile: entry.url.path)
         }
     }
 }

@@ -118,16 +118,16 @@ enum LocalFileOperations {
         return try copy.get()
     }
 
-    private static func publishCopy(_ draft: URL, to destination: URL, duplicate: Bool) throws -> FileReversal {
+    static func publishCopy(_ draft: URL, to destination: URL, duplicate: Bool = false) throws -> FileReversal {
         // Keep the descriptor across the rename so the lock is restored on the copied inode.
         let descriptor = open(draft.path, O_EVTONLY | O_SYMLINK | O_CLOEXEC)
-        guard descriptor >= 0 else { throw POSIXError(POSIXErrorCode(rawValue: errno) ?? .EIO) }
+        guard descriptor >= 0 else { throw posixError() }
         defer { close(descriptor) }
         var info = stat()
-        guard fstat(descriptor, &info) == 0 else { throw POSIXError(POSIXErrorCode(rawValue: errno) ?? .EIO) }
+        guard fstat(descriptor, &info) == 0 else { throw posixError() }
         let unlocked = info.st_flags & ~UInt32(UF_IMMUTABLE | UF_APPEND)
         if unlocked != info.st_flags, fchflags(descriptor, unlocked) != 0 {
-            throw POSIXError(POSIXErrorCode(rawValue: errno) ?? .EIO)
+            throw posixError()
         }
         var number = 2
         while true {
@@ -139,8 +139,7 @@ enum LocalFileOperations {
                 try moveWithoutReplacing(draft, to: target)
                 let reversal = FileReversal.removeNewItem(target)
                 if unlocked != info.st_flags, fchflags(descriptor, info.st_flags) != 0 {
-                    let error = POSIXError(POSIXErrorCode(rawValue: errno) ?? .EIO)
-                    throw Failure(error.localizedDescription, reversals: [reversal])
+                    throw Failure(posixError().localizedDescription, reversals: [reversal])
                 }
                 return reversal
             } catch let error as CocoaError where duplicate && error.code == .fileWriteFileExists {
@@ -149,21 +148,21 @@ enum LocalFileOperations {
         }
     }
 
-    private static func removeCopyStaging(_ staging: URL) throws {
+    static func removeCopyStaging(_ staging: URL) throws {
         let manager = FileManager.default
         do { try manager.removeItem(at: staging) }
         catch {
             // A partial copy can include read-only directories and locked descendants.
             func unlock(_ path: String) throws {
                 var info = stat()
-                guard lstat(path, &info) == 0 else { throw POSIXError(POSIXErrorCode(rawValue: errno) ?? .EIO) }
+                guard lstat(path, &info) == 0 else { throw posixError() }
                 let flags = info.st_flags & ~UInt32(UF_IMMUTABLE | UF_APPEND)
                 if flags != info.st_flags, lchflags(path, flags) != 0 {
-                    throw POSIXError(POSIXErrorCode(rawValue: errno) ?? .EIO)
+                    throw posixError()
                 }
                 guard info.st_mode & S_IFMT == S_IFDIR else { return }
                 if info.st_mode & 0o700 != 0o700, chmod(path, info.st_mode | 0o700) != 0 {
-                    throw POSIXError(POSIXErrorCode(rawValue: errno) ?? .EIO)
+                    throw posixError()
                 }
                 for name in try manager.contentsOfDirectory(atPath: path) { try unlock(path + "/" + name) }
             }
@@ -172,7 +171,7 @@ enum LocalFileOperations {
         }
     }
 
-    private static func duplicateName(for name: String, number: Int) -> String {
+    static func duplicateName(for name: String, number: Int) -> String {
         var stem = (name as NSString).deletingPathExtension
         let ext = (name as NSString).pathExtension
         var suffix = ext.isEmpty ? " \(number)" : " \(number).\(ext)"
@@ -194,7 +193,179 @@ enum LocalFileOperations {
         case 0: return
         case EEXIST: throw CocoaError(.fileWriteFileExists, userInfo: [NSFilePathErrorKey: destination.path])
         case ENOTSUP: try FileManager.default.moveItem(at: source, to: destination)
-        default: throw POSIXError(POSIXErrorCode(rawValue: code) ?? .EIO)
+        default: throw posixError(code)
+        }
+    }
+
+    static func duplicate(_ items: [URL]) throws -> [FileReversal] {
+        try perform(topLevelSources(items), verb: L10n.text("製作副本")) { source in
+            guard source.path != "/" else {
+                throw Failure(L10n.text("無法複製此項目"))
+            }
+            let folder = source.deletingLastPathComponent().resolvingSymlinksInPath().standardizedFileURL
+            return try copyItem(source, into: folder, duplicate: true)
+        }
+    }
+
+    static func tags(for items: [URL], fallbackColors: [String: FinderTagColor] = [:]) -> (common: Set<String>, any: Set<String>, ordered: [FileTag]) {
+        var common: Set<String>?
+        var any: Set<String> = []
+        var ordered: [FileTag] = []
+        for item in items {
+            let itemTags = FinderTags.readFileTags(at: item, fallbackColors: fallbackColors)
+            for tag in itemTags where any.insert(tag.name).inserted {
+                ordered.append(tag)
+            }
+            let itemSet = Set(itemTags.map(\.name))
+            common = common.map { $0.intersection(itemSet) } ?? itemSet
+        }
+        return (common ?? [], any, ordered)
+    }
+
+    private static func tagTargets(_ items: [URL]) -> [URL] {
+        items.filter { $0.isFileURL && $0.path.hasPrefix("/") }
+    }
+
+    static func addTag(_ tag: FileTag, to items: [URL], fallbackColors: [String: FinderTagColor] = [:]) throws -> [FileReversal] {
+        let targets = tagTargets(items)
+        guard !targets.isEmpty else { return [] }
+        return try perform(targets, verb: L10n.text("設定標籤")) { item in
+            var current = FinderTags.readFileTags(at: item, fallbackColors: fallbackColors)
+            if let existingIndex = current.firstIndex(where: { $0.name == tag.name }) {
+                guard current[existingIndex].color != tag.color else { return nil }
+                current[existingIndex].color = tag.color
+            } else {
+                current.append(tag)
+            }
+            return try .setTags(current, on: item)
+        }
+    }
+
+    static func toggleTag(_ tag: FileTag, on items: [URL], fallbackColors: [String: FinderTagColor] = [:]) throws -> [FileReversal] {
+        let targets = tagTargets(items)
+        guard !targets.isEmpty else { return [] }
+        let removesTag = targets.allSatisfy { url in
+            FinderTags.readFileTags(at: url, fallbackColors: fallbackColors).contains { $0.name == tag.name }
+        }
+        return try perform(targets, verb: L10n.text("設定標籤")) { item in
+            var current = FinderTags.readFileTags(at: item, fallbackColors: fallbackColors)
+            if removesTag {
+                guard current.contains(where: { $0.name == tag.name }) else { return nil }
+                current.removeAll { $0.name == tag.name }
+            } else if let existingIndex = current.firstIndex(where: { $0.name == tag.name }) {
+                guard current[existingIndex].color != tag.color else { return nil }
+                current[existingIndex].color = tag.color
+            } else {
+                current.append(tag)
+            }
+            return try .setTags(current, on: item)
+        }
+    }
+
+    static func toggleTag(_ tag: String, on items: [URL]) throws -> [FileReversal] {
+        try toggleTag(FileTag(name: tag, color: .inferred(from: tag)), on: items)
+    }
+
+    static func removeTag(named name: String, from items: [URL], fallbackColors: [String: FinderTagColor] = [:]) throws -> [FileReversal] {
+        return try perform(tagTargets(items), verb: L10n.text("移除標籤")) { item in
+            var current = FinderTags.readFileTags(at: item, fallbackColors: fallbackColors)
+            guard current.contains(where: { $0.name == name }) else { return nil }
+            current.removeAll { $0.name == name }
+            return try .setTags(current, on: item)
+        }
+    }
+
+    static func replaceTag(named oldName: String, with updated: FileTag, on items: [URL],
+                           fallbackColors: [String: FinderTagColor] = [:]) throws -> [FileReversal] {
+        return try perform(tagTargets(items), verb: L10n.text("設定標籤")) { item in
+            var current = FinderTags.readFileTags(at: item, fallbackColors: fallbackColors)
+            guard let index = current.firstIndex(where: { $0.name == oldName }) else { return nil }
+            guard current[index] != updated else { return nil }
+            current[index] = updated
+            var seen: Set<String> = []
+            current = current.filter { seen.insert($0.name).inserted }
+            return try .setTags(current, on: item)
+        }
+    }
+
+    static func clearTags(on items: [URL]) throws -> [FileReversal] {
+        return try perform(tagTargets(items), verb: L10n.text("清除標籤")) { item in
+            let current = FinderTags.readFileTags(at: item)
+            guard !current.isEmpty else { return nil }
+            return try .setTags([], on: item)
+        }
+    }
+
+    static func putBack(_ items: [URL], from trashDirectory: URL, location: FileTrash = .current) throws -> [FileReversal] {
+        let standardizedTrash = trashDirectory.standardizedFileURL.path
+        return try perform(topLevelSources(items), verb: L10n.text("放回原處")) { source in
+            guard source.deletingLastPathComponent().standardizedFileURL.path == standardizedTrash else {
+                throw Failure(L10n.text("找不到「%@」原本的位置", source.lastPathComponent))
+            }
+            guard let destination = location.originalURL(for: source) else {
+                throw Failure(L10n.text("找不到「%@」原本的位置", source.lastPathComponent))
+            }
+            let parent = destination.deletingLastPathComponent()
+            var isDirectory: ObjCBool = false
+            guard FileManager.default.fileExists(atPath: parent.path, isDirectory: &isDirectory), isDirectory.boolValue else {
+                throw Failure(L10n.text("原來的資料夾「%@」已不存在", parent.lastPathComponent))
+            }
+            return try .putBack(source, to: destination, location: location)
+        }
+    }
+
+    static func deleteImmediately(_ items: [URL], progress: (TrashEmptyingProgress) -> Void = { _ in }) throws {
+        let sources = topLevelSources(items).filter { $0.path != "/" }
+        guard !sources.isEmpty else { return }
+        var byParent: [URL: [String]] = [:]
+        var parentOrder: [URL] = []
+        for source in sources {
+            let parent = source.deletingLastPathComponent().resolvingSymlinksInPath().standardizedFileURL
+            if byParent[parent] == nil { parentOrder.append(parent) }
+            byParent[parent, default: []].append(source.lastPathComponent)
+        }
+        var failures: [String] = []
+        for parent in parentOrder {
+            let descriptor = open(parent.path, O_RDONLY | O_DIRECTORY | O_NOFOLLOW | O_CLOEXEC)
+            guard descriptor >= 0 else {
+                let error = posixError()
+                for name in byParent[parent, default: []] {
+                    failures.append("\(name)（\(error.localizedDescription)）")
+                }
+                continue
+            }
+            defer { close(descriptor) }
+            var root = stat()
+            guard fstat(descriptor, &root) == 0 else {
+                failures.append("\(parent.lastPathComponent)（\(posixError().localizedDescription)）")
+                continue
+            }
+            var snapshot: [TrashRemovalRequest.Item] = []
+            for name in byParent[parent, default: []] {
+                var info = stat()
+                if fstatat(descriptor, name, &info, AT_SYMLINK_NOFOLLOW) != 0 {
+                    let code = errno
+                    if code != ENOENT {
+                        failures.append("\(name)（\(posixError(code).localizedDescription)）")
+                    }
+                } else if info.st_dev != root.st_dev {
+                    failures.append("\(name)（\(POSIXError(.EBUSY).localizedDescription)）")
+                } else {
+                    snapshot.append(.init(name: name, inode: info.st_ino))
+                }
+            }
+            guard !snapshot.isEmpty else { continue }
+            let request = TrashRemovalRequest(directory: parent, device: root.st_dev, inode: root.st_ino, items: snapshot)
+            do {
+                for failure in try request.remove(from: descriptor, progress: progress) {
+                    failures.append("\(failure.name)（\(failure.message)）")
+                }
+            } catch {
+                failures.append("\(parent.lastPathComponent)（\(error.localizedDescription)）")
+            }
+        }
+        if !failures.isEmpty {
+            throw Failure(failures.joined(separator: "\n"))
         }
     }
 
@@ -218,12 +389,13 @@ enum LocalFileOperations {
         try perform(topLevelSources(items), verb: L10n.text("移到垃圾桶")) { try .trash($0) }
     }
 
-    static func emptyTrash(at directory: URL, retrying request: TrashRemovalRequest? = nil, authorize: (TrashRemovalRequest) throws -> Void = {
-        try $0.removeWithAdministratorPrivileges()
-    }) throws {
+    static func emptyTrash(at directory: URL, only selectedNames: Set<String>? = nil,
+                           retrying request: TrashRemovalRequest? = nil,
+                           authorize: (TrashRemovalRequest) throws -> Void = { try $0.removeWithAdministratorPrivileges() },
+                           progress: (TrashEmptyingProgress) -> Void = { _ in }) throws {
         // Keep deletion rooted in the opened Trash even if its path changes during the operation.
         let descriptor = open(directory.path, O_RDONLY | O_DIRECTORY | O_NOFOLLOW | O_CLOEXEC)
-        guard descriptor >= 0 else { throw POSIXError(POSIXErrorCode(rawValue: errno) ?? .EIO) }
+        guard descriptor >= 0 else { throw posixError() }
         defer { close(descriptor) }
 
         var root = stat()
@@ -235,7 +407,9 @@ enum LocalFileOperations {
             items = try request.remainingItems().map { ($0.name, $0.inode) }
         } else {
             items = try FileManager.default.contentsOfDirectory(at: directory, includingPropertiesForKeys: nil)
-                .map { ($0.lastPathComponent, nil) }
+                .map(\.lastPathComponent)
+                .filter { selectedNames == nil || selectedNames?.contains($0) == true }
+                .map { ($0, nil) }
         }
         var snapshot: [TrashRemovalRequest.Item] = []
         var failures: [String] = []
@@ -253,19 +427,19 @@ enum LocalFileOperations {
                 continue
             }
             if code != ENOENT {
-                let error = POSIXError(POSIXErrorCode(rawValue: code) ?? .EIO)
-                failures.append("\(name)（\(error.localizedDescription)）")
+                failures.append("\(name)（\(posixError(code).localizedDescription)）")
             }
         }
         let removal = TrashRemovalRequest(directory: directory, device: root.st_dev, inode: root.st_ino, items: snapshot)
         var deniedNames: Set<String> = []
-        for failure in try removal.remove() {
+        for failure in try removal.remove(from: descriptor, progress: progress) {
             if failure.code == EACCES || failure.code == EPERM { deniedNames.insert(failure.name) }
             else { failures.append("\(failure.name)（\(failure.message)）") }
         }
         let denied = snapshot.filter { deniedNames.contains($0.name) }
 
         if !denied.isEmpty {
+            progress(.authorizing)
             let request = TrashRemovalRequest(directory: directory, device: root.st_dev, inode: root.st_ino, items: denied)
             do { try authorize(request) }
             catch let error as Failure {
@@ -316,5 +490,9 @@ enum LocalFileOperations {
             throw Failure(message + failures.joined(separator: "\n"), reversals: reversals)
         }
         return reversals
+    }
+
+    private static func posixError(_ code: Int32 = errno) -> POSIXError {
+        POSIXError(POSIXErrorCode(rawValue: code) ?? .EIO)
     }
 }

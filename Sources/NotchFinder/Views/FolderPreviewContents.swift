@@ -51,6 +51,10 @@ struct FolderPreviewContents: View {
                             .lineLimit(1)
                             .truncationMode(.middle)
                             .help(entry.name)
+                        if !entry.tags.isEmpty {
+                            Spacer(minLength: 4)
+                            FileTagDots(tags: entry.tags, size: max(8, interfaceSize.panelText - 4))
+                        }
                     }
                     .frame(minHeight: interfaceSize.row.height)
                 }
@@ -60,7 +64,7 @@ struct FolderPreviewContents: View {
             .font(.system(size: interfaceSize.panelText))
             .tableStyle(.inset)
             Divider()
-            Text(L10n.text("%@ 個項目", String(describing: entries.count.formatted())))
+            Text(L10n.text("%@ 個項目", entries.count.formatted(.number.locale(L10n.locale))))
                 .font(.system(size: interfaceSize.panelText - 1))
                 .foregroundStyle(.secondary)
                 .padding(.vertical, 6)

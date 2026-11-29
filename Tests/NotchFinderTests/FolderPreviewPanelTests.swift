@@ -46,7 +46,7 @@ struct FolderPreviewPanelTests {
         }
 
         let overlay = try #require(NSApplication.shared.windows.first {
-            $0.isVisible && $0.styleMask.contains(.nonactivatingPanel)
+            $0.isVisible && $0.styleMask.contains(.nonactivatingPanel) && !($0 is NotchPanel)
                 && !existingWindows.contains(ObjectIdentifier($0))
         })
         let canvas = try #require(overlay.contentView?.layer)

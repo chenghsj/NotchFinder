@@ -46,6 +46,9 @@ final class BrowserTabs {
         settings.filePresentationDidChange = { [weak self] in
             self?.items.forEach { $0.browser.filePresentationDidChange() }
         }
+        settings.showsHiddenItemsDidChange = { [weak self] value in
+            self?.items.forEach { $0.browser.applyShowsHidden(value) }
+        }
     }
 
     func setPanelVisible(_ visible: Bool) {
@@ -57,6 +60,7 @@ final class BrowserTabs {
             rememberLocation()
         } else {
             active.browser.cancelEditing()
+            active.browser.dismissInfo()
         }
     }
 
@@ -64,6 +68,7 @@ final class BrowserTabs {
         if !showsClipboard {
             onLeaveFileContent?()
             active.browser.cancelEditing()
+            active.browser.dismissInfo()
             showsClipboard = true
             updateActiveContent(revalidation: .quietly)
             rememberLocation()
@@ -87,8 +92,18 @@ final class BrowserTabs {
         browse { $0.showTag(name) }
     }
 
+    func beginEditing(_ request: BrowserEdit) {
+        browse { $0.beginEditing(request) }
+    }
+
+    func goBack() {
+        if showsClipboard { closeClipboard() }
+        else { active.browser.goBack() }
+    }
+
     func goForward() {
-        browse { $0.goForward() }
+        guard !showsClipboard else { return }
+        active.browser.goForward()
     }
 
     func goUp() {
@@ -99,6 +114,7 @@ final class BrowserTabs {
         let browser = FileBrowser(initialDirectory: active.browser.directory, sidebar: active.browser.sidebar,
                                   settings: settings, contentSource: contentSource, fileHistory: fileHistory)
         browser.onPreview = active.browser.onPreview
+        browser.onConfirmDeleteImmediately = active.browser.onConfirmDeleteImmediately
         trackLocation(of: browser)
         let tab = Tab(browser: browser)
         items.append(tab)
@@ -129,6 +145,7 @@ final class BrowserTabs {
         onLeaveFileContent?()
         active.browser.setContentActive(false, revalidation: .afterDelay)
         active.browser.cancelEditing()
+        active.browser.dismissInfo()
         showsClipboard = false
         active = tab
         updateActiveContent(revalidation: .afterDelay)

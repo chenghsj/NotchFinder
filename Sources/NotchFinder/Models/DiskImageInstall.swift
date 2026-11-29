@@ -80,12 +80,11 @@ enum DiskImageInstall {
             }
         } else {
             let scratch = directory.appendingPathComponent(".notchfinder-install-\(UUID().uuidString)", isDirectory: true)
-            try manager.createDirectory(at: scratch, withIntermediateDirectories: false)
-            defer { try? manager.removeItem(at: scratch) }
+            try manager.createDirectory(at: scratch, withIntermediateDirectories: false, attributes: [.posixPermissions: 0o700])
+            defer { try? LocalFileOperations.removeCopyStaging(scratch) }
             let draft = scratch.appendingPathComponent(name, isDirectory: true)
             try manager.copyItem(at: source, to: draft)
-            try manager.moveItem(at: draft, to: destination)
-            reversals.append(.removeNewItem(destination))
+            reversals.append(try LocalFileOperations.publishCopy(draft, to: destination))
         }
 
         let warning: String?

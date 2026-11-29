@@ -26,6 +26,10 @@ struct NotchGeometry {
         return NSRect(x: frame.midX - width / 2, y: bottom, width: width, height: frame.maxY - bottom + 1)
     }
 
+    static func trigger(frame: NSRect, visibleFrame: NSRect, notch: NotchGeometry?) -> NSRect {
+        notch?.trigger ?? topCenterTrigger(frame: frame, visibleFrame: visibleFrame)
+    }
+
     init?(frame: NSRect, topInset: CGFloat, leftArea: NSRect?, rightArea: NSRect?) {
         guard topInset > 0,
               let left = leftArea,

@@ -116,7 +116,12 @@ struct FileListing {
                 }
                 result = entries.sorted(using: sortOrder.isEmpty ? [comparator] : sortOrder)
             }
-            return foldersFirst ? result.filter(\.isFolder) + result.filter { !$0.isFolder } : result
+            guard foldersFirst else { return result }
+            var partitioned: [FileEntry] = []
+            partitioned.reserveCapacity(result.count)
+            for entry in result where entry.isFolder { partitioned.append(entry) }
+            for entry in result where !entry.isFolder { partitioned.append(entry) }
+            return partitioned
         }
 
         switch displayMode {

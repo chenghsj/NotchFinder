@@ -12,6 +12,7 @@ private extension PreferencesPage {
         case .clipboard: L10n.text("剪貼簿")
         case .shortcuts: L10n.text("快捷鍵")
         case .about: L10n.text("關於")
+        case .uninstall: L10n.text("解除安裝")
         }
     }
 
@@ -24,6 +25,7 @@ private extension PreferencesPage {
         case .clipboard: "clipboard"
         case .shortcuts: "keyboard"
         case .about: "info.circle"
+        case .uninstall: "trash"
         }
     }
 }
@@ -40,6 +42,7 @@ struct PreferencesView: View {
     let updates: AppUpdates
     var restoreSize: () -> Void
     var saveSize: () -> Void
+    var uninstall: () throws -> Void
 
     private let sidebarDividerWidth: CGFloat = 7
 
@@ -77,6 +80,7 @@ struct PreferencesView: View {
                     case .clipboard: clipboard
                     case .shortcuts: keyBindings
                     case .about: AboutSettingsView()
+                    case .uninstall: UninstallSettingsView(uninstall: uninstall)
                     }
                 }
                 .scrollContentBackground(preset == .native ? .automatic : .hidden)
@@ -277,11 +281,16 @@ struct PreferencesView: View {
                     Button(L10n.text("打開系統設定…"), action: FileAccess.openSystemSettings)
                 }
             }
-            Section(L10n.text("列表")) {
-                Toggle(L10n.text("顯示隱藏項目"), isOn: Binding(
-                    get: { tabs.active.browser.showsHidden },
-                    set: { tabs.active.browser.setShowsHidden($0) }
-                ))
+            Section(L10n.text("顯示")) {
+                Picker(L10n.text("預設顯示方式"), selection: $settings.defaultDisplayMode) {
+                    ForEach(FileDisplayMode.allCases, id: \.self) { mode in Text(mode.title).tag(mode) }
+                }
+                Picker(L10n.text("預設排序方式"), selection: $settings.fileSort) {
+                    ForEach(FileSort.allCases, id: \.self) { sort in Text(sort.title).tag(sort) }
+                }
+                Toggle(L10n.text("將資料夾保持在最上方"), isOn: $settings.foldersFirst)
+                Toggle(L10n.text("依加入日期將下載項目與垃圾桶分組"), isOn: $settings.groupsByAddedDate)
+                Toggle(L10n.text("顯示隱藏項目"), isOn: $settings.showsHiddenItems)
             }
             Section(L10n.text("安裝")) {
                 Toggle(L10n.text("安裝後退出磁碟並將 .dmg 移到垃圾桶"), isOn: $settings.cleansDiskImageAfterInstall)

@@ -61,7 +61,7 @@ final class L10n: Sendable {
         let resources = shared.resources
         let translation = resources.bundle.localizedString(forKey: key, value: key, table: nil)
         guard !arguments.isEmpty else { return translation }
-        return String(format: translation, locale: .current, arguments: arguments)
+        return String(format: translation, locale: resources.locale, arguments: arguments)
     }
 
     static var locale: Locale { shared.resources.locale }

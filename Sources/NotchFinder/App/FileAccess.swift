@@ -4,7 +4,7 @@ import Darwin
 enum FileAccess {
     static func needsStartupPermission(
         for startupDirectory: URL?,
-        trashDirectory: URL? = FileManager.default.urls(for: .trashDirectory, in: .userDomainMask).first
+        trashDirectory: URL? = FileTrash.current.directory
     ) -> Bool {
         // If the protected Trash is already denied, show the app's prompt before opening another protected folder.
         isDenied(at: trashDirectory) || (startupDirectory != trashDirectory && isDenied(at: startupDirectory))
@@ -46,6 +46,13 @@ enum FileAccess {
     @MainActor
     static func openAppManagementSettings() {
         if let url = URL(string: "x-apple.systempreferences:com.apple.preference.security?Privacy_AppBundles") {
+            NSWorkspace.shared.open(url)
+        }
+    }
+
+    @MainActor
+    static func openAutomationSettings() {
+        if let url = URL(string: "x-apple.systempreferences:com.apple.preference.security?Privacy_Automation") {
             NSWorkspace.shared.open(url)
         }
     }

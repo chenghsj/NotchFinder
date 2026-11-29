@@ -17,6 +17,13 @@ final class FileOperationHistory {
     }
 
     @ObservationIgnored var deliver: ((Completion) -> Void)?
+    @MainActor @Observable
+    final class TrashProgress {
+        var current = TrashEmptyingProgress.preparing
+        @ObservationIgnored var onFinish: (() -> Void)?
+    }
+
+    var trashProgress: TrashProgress?
     private(set) var trashFailure: (message: String?, request: TrashRemovalRequest)?
 
     enum Direction: Sendable {
@@ -59,7 +66,9 @@ final class FileOperationHistory {
     }
 
     private func finish(_ result: Completion, from origin: FileBrowser) {
+        let finishedTrash = trashProgress
         if case .emptiedTrash(let message, let request) = result {
+            trashProgress = nil
             trashFailure = request.map { (message, $0) }
         }
         isRunning = false
@@ -68,6 +77,7 @@ final class FileOperationHistory {
         }
         if let deliver { deliver(result) }
         else { origin.receive(result) }
+        finishedTrash?.onFinish?()
     }
 
     func clearTrashFailure() { trashFailure = nil }

@@ -4,8 +4,9 @@ import Foundation
 struct FileReversal: Sendable {
     private enum Action: Sendable {
         case move(to: URL)
-        case trash(emptyFolderOnly: Bool)
-        case restore(to: URL, emptyFolderOnly: Bool)
+        case trash(emptyFolderOnly: Bool, unlockOwned: Bool, location: FileTrash)
+        case restore(to: URL, emptyFolderOnly: Bool, unlockOwned: Bool, location: FileTrash)
+        case setTags([FileTag])
     }
 
     struct MissingItem: LocalizedError {
@@ -85,21 +86,40 @@ struct FileReversal: Sendable {
         return Self(item: destination, action: .move(to: item), previousIdentity: identity)
     }
 
-    static func removeNewItem(_ item: URL, emptyFolderOnly: Bool = false) -> Self {
-        Self(item: item, action: .trash(emptyFolderOnly: emptyFolderOnly))
+    static func removeNewItem(_ item: URL, emptyFolderOnly: Bool = false, location: FileTrash = .current) -> Self {
+        Self(item: item, action: .trash(emptyFolderOnly: emptyFolderOnly, unlockOwned: true, location: location))
     }
 
-    static func trash(_ item: URL) throws -> Self {
-        try trash(item, emptyFolderOnly: false, identity: try? Identity(at: item))
+    static func trash(_ item: URL, location: FileTrash = .current) throws -> Self {
+        try trash(item, emptyFolderOnly: false, unlockOwned: false, identity: try? Identity(at: item), location: location)
     }
 
-    private static func trash(_ item: URL, emptyFolderOnly: Bool, identity: Identity?) throws -> Self {
-        var resultingURL: NSURL?
-        try FileManager.default.trashItem(at: item, resultingItemURL: &resultingURL)
-        guard let resultingURL else {
-            throw LocalFileOperations.Failure(L10n.text("「%@」已移到垃圾桶，但無法取得其位置", item.lastPathComponent))
+    static func putBack(_ item: URL, to destination: URL, location: FileTrash = .current) throws -> Self {
+        let identity = try Identity(at: item)
+        let originKey = location.identityKey(for: item)
+        _ = try withTemporaryUnlock(at: item, matching: identity, enabled: true) { () -> URL in
+            try LocalFileOperations.moveWithoutReplacing(item, to: destination)
+            return destination
         }
-        return Self(item: resultingURL as URL, action: .restore(to: item, emptyFolderOnly: emptyFolderOnly),
+        if let originKey { location.forgetOrigin(forKey: originKey) }
+        return Self(item: destination,
+                    action: .trash(emptyFolderOnly: false, unlockOwned: false, location: location),
+                    previousIdentity: identity)
+    }
+
+    static func setTags(_ tags: [FileTag], on item: URL) throws -> Self {
+        let identity = try Identity(at: item)
+        let previous = FinderTags.readFileTags(at: item)
+        try FinderTags.writeFileTags(tags, to: item)
+        return Self(item: item, action: .setTags(previous), previousIdentity: identity)
+    }
+
+    private static func trash(_ item: URL, emptyFolderOnly: Bool, unlockOwned: Bool, identity: Identity?, location: FileTrash) throws -> Self {
+        let resultingURL = try withTemporaryUnlock(at: item, matching: identity, enabled: unlockOwned) {
+            try location.move(item)
+        }
+        return Self(item: resultingURL,
+                    action: .restore(to: item, emptyFolderOnly: emptyFolderOnly, unlockOwned: unlockOwned, location: location),
                     previousIdentity: identity)
     }
 
@@ -115,20 +135,73 @@ struct FileReversal: Sendable {
         if current != identity {
             // A remount can assign a new device number to the same volume.
             guard let device = try volume?.mountedDevice(previousDevice: identity.device),
-                  identity.matches(current, on: device) else { throw MissingItem(item) }
+                   identity.matches(current, on: device) else { throw MissingItem(item) }
         }
 
         switch action {
         case .move(let destination):
             return try Self.move(item, to: destination)
-        case .trash(let emptyFolderOnly):
+        case .trash(let emptyFolderOnly, let unlockOwned, let location):
             if emptyFolderOnly, try !FileManager.default.contentsOfDirectory(atPath: item.path).isEmpty {
                 throw LocalFileOperations.Failure(L10n.text("「%@」已包含項目，無法復原新增資料夾", item.lastPathComponent))
             }
-            return try Self.trash(item, emptyFolderOnly: emptyFolderOnly, identity: current)
-        case .restore(let destination, let emptyFolderOnly):
-            try FileManager.default.moveItem(at: item, to: destination)
-            return Self(item: destination, action: .trash(emptyFolderOnly: emptyFolderOnly), previousIdentity: current)
+            return try Self.trash(item, emptyFolderOnly: emptyFolderOnly, unlockOwned: unlockOwned,
+                                  identity: current, location: location)
+        case .restore(let destination, let emptyFolderOnly, let unlockOwned, let location):
+            let originKey = location.identityKey(for: item)
+            _ = try Self.withTemporaryUnlock(at: item, matching: current, enabled: unlockOwned) { () -> URL in
+                try FileManager.default.moveItem(at: item, to: destination)
+                return destination
+            }
+            if let originKey { location.forgetOrigin(forKey: originKey) }
+            return Self(item: destination,
+                        action: .trash(emptyFolderOnly: emptyFolderOnly, unlockOwned: unlockOwned, location: location),
+                        previousIdentity: current)
+        case .setTags(let previous):
+            return try Self.setTags(previous, on: item)
+        }
+    }
+
+    private static func withTemporaryUnlock(at url: URL, matching expected: Identity?, enabled: Bool,
+                                            move: () throws -> URL) throws -> URL {
+        guard enabled, let expected else { return try move() }
+        var info = stat()
+        guard lstat(url.path, &info) == 0 else { return try move() }
+        let lock = UInt32(UF_IMMUTABLE)
+        let kind = info.st_mode & S_IFMT
+        guard info.st_flags & lock != 0, info.st_uid == geteuid(),
+              kind == S_IFDIR || (kind == S_IFREG && info.st_nlink == 1) else {
+            return try move()
+        }
+        let fd = open(url.path, O_EVTONLY | O_SYMLINK | O_CLOEXEC)
+        guard fd >= 0 else { throw POSIXError(POSIXErrorCode(rawValue: errno) ?? .EIO) }
+        defer { close(fd) }
+        var pinned = stat()
+        guard fstat(fd, &pinned) == 0 else { throw POSIXError(POSIXErrorCode(rawValue: errno) ?? .EIO) }
+        guard pinned.st_dev == info.st_dev, pinned.st_ino == expected.inode,
+              pinned.st_uid == geteuid(), kind == S_IFDIR || pinned.st_nlink == 1 else {
+            throw MissingItem(url)
+        }
+        if pinned.st_flags & lock != 0, fchflags(fd, pinned.st_flags & ~lock) != 0 {
+            throw POSIXError(POSIXErrorCode(rawValue: errno) ?? .EIO)
+        }
+        do {
+            let movedURL = try move()
+            var current = stat()
+            if fstat(fd, &current) == 0, kind == S_IFDIR || current.st_nlink > 0 {
+                _ = fchflags(fd, current.st_flags | lock)
+            }
+            var movedInfo = stat()
+            if lstat(movedURL.path, &movedInfo) == 0, movedInfo.st_ino != pinned.st_ino, movedInfo.st_uid == geteuid() {
+                _ = lchflags(movedURL.path, movedInfo.st_flags | lock)
+            }
+            return movedURL
+        } catch {
+            var current = stat()
+            if fstat(fd, &current) == 0, kind == S_IFDIR || current.st_nlink > 0 {
+                _ = fchflags(fd, current.st_flags | lock)
+            }
+            throw error
         }
     }
 }

@@ -71,8 +71,11 @@ enum ClipboardContents: Codable, Equatable, Sendable {
         if let type = images.first(where: types.contains), let data = pasteboard.data(forType: type) {
             return .image(type: type.rawValue, data: data)
         }
-        if allowImageFallback, let data = NSImage(pasteboard: pasteboard)?.tiffRepresentation {
-            return .image(type: NSPasteboard.PasteboardType.tiff.rawValue, data: data)
+        if allowImageFallback, let tiff = NSImage(pasteboard: pasteboard)?.tiffRepresentation {
+            if let png = NSBitmapImageRep(data: tiff)?.representation(using: .png, properties: [:]) {
+                return .image(type: NSPasteboard.PasteboardType.png.rawValue, data: png)
+            }
+            return .image(type: NSPasteboard.PasteboardType.tiff.rawValue, data: tiff)
         }
         return .empty
     }

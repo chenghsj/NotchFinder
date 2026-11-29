@@ -114,7 +114,7 @@ enum FileDisplaySize: String, CaseIterable {
 }
 
 enum PreferencesPage: String, CaseIterable {
-    case triggers, appearance, sidebar, browsing, clipboard, shortcuts, about
+    case triggers, appearance, sidebar, browsing, clipboard, shortcuts, about, uninstall
 }
 
 @MainActor
@@ -132,6 +132,8 @@ final class NotchSettings {
     @ObservationIgnored var interfaceLanguageDidChange: ((InterfaceLanguage) -> Void)?
     @ObservationIgnored var updatePreferencesDidChange: (() -> Void)?
     @ObservationIgnored var filePresentationDidChange: (() -> Void)?
+    @ObservationIgnored var hoverPreferencesDidChange: (() -> Void)?
+    @ObservationIgnored var showsHiddenItemsDidChange: ((Bool) -> Void)?
 
     private(set) var appearance: PanelAppearance {
         didSet {
@@ -173,7 +175,20 @@ final class NotchSettings {
         checksForUpdates && automaticallyUpdates
     }
     var updateReadyToInstall = false
-    var hoverEnabled: Bool { didSet { defaults.set(hoverEnabled, forKey: "hoverEnabled") } }
+    var hoverEnabled: Bool {
+        didSet {
+            guard hoverEnabled != oldValue else { return }
+            defaults.set(hoverEnabled, forKey: "hoverEnabled")
+            hoverPreferencesDidChange?()
+        }
+    }
+    var showsHiddenItems: Bool {
+        didSet {
+            guard showsHiddenItems != oldValue else { return }
+            defaults.set(showsHiddenItems, forKey: "showsHiddenItems")
+            showsHiddenItemsDidChange?(showsHiddenItems)
+        }
+    }
     var hoverDelay: Double { didSet { defaults.set(hoverDelay, forKey: "hoverDelay") } }
     var autoHide: Bool { didSet { defaults.set(autoHide, forKey: "autoHide") } }
     var hideDelay: Double { didSet { defaults.set(hideDelay, forKey: "hideDelay") } }
@@ -206,7 +221,12 @@ final class NotchSettings {
             if fileSort != oldValue { filePresentationDidChange?() }
         }
     }
-    var foldersFirst: Bool { didSet { defaults.set(foldersFirst, forKey: "foldersFirst") } }
+    var foldersFirst: Bool {
+        didSet {
+            defaults.set(foldersFirst, forKey: "foldersFirst")
+            if foldersFirst != oldValue { filePresentationDidChange?() }
+        }
+    }
     var groupsByAddedDate: Bool {
         didSet {
             defaults.set(groupsByAddedDate, forKey: "groupsByAddedDate")
@@ -242,6 +262,7 @@ final class NotchSettings {
         automaticallyUpdates = defaults.object(forKey: "automaticallyUpdates") as? Bool
             ?? (defaults.bool(forKey: "automaticallyDownloadsUpdates") && defaults.bool(forKey: "automaticallyInstallsUpdates"))
         hoverEnabled = defaults.object(forKey: "hoverEnabled") as? Bool ?? true
+        showsHiddenItems = defaults.bool(forKey: "showsHiddenItems")
         hoverDelay = Self.delay(defaults.object(forKey: "hoverDelay"), fallback: 0.15)
         autoHide = defaults.object(forKey: "autoHide") as? Bool ?? true
         hideDelay = Self.delay(defaults.object(forKey: "hideDelay"), fallback: 0.24)

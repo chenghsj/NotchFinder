@@ -4,6 +4,10 @@ import AppKit
 @MainActor
 enum NotchFinderApp {
     static func main() {
+        if CommandLine.arguments.dropFirst().first == AppUninstaller.helperArgument {
+            AppUninstaller.finishAfterQuit()
+            return
+        }
         let app = NSApplication.shared
         let delegate = AppDelegate()
         app.setActivationPolicy(.accessory)
@@ -19,7 +23,11 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuItemValidation {
     private lazy var controller = NotchController(settings: settings, shortcuts: shortcuts)
     private lazy var updates = AppUpdates(settings: settings)
     private lazy var preferences = PreferencesWindowController(settings: settings, shortcuts: shortcuts,
-                                                              controller: controller, updates: updates)
+                                                              controller: controller, updates: updates,
+                                                              uninstall: { [unowned self] in try self.uninstall() })
+    private var dockIconVisibility: DockIconVisibility?
+    private let installedBundle = try? AppUninstaller.bundleIdentity(at: Bundle.main.bundleURL)
+    private var pendingUninstall: AppUninstaller.Session?
     private var globalHotKeys: PanelGlobalHotKeys?
     private var settingsMenuItems: [NSMenuItem] = []
     private var localizedMenuItems: [(item: NSMenuItem, key: String)] = []
@@ -34,7 +42,15 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuItemValidation {
         }
         controller.openSettings = { [weak self] in self?.openPreferences() }
         configureAppMenu()
-        configureDockIconVisibility(settings: settings, application: NSApp)
+        let dockVisibility = DockIconVisibility(
+            settings: settings,
+            application: NSApp,
+            isPreferencesVisible: { [weak self] in self?.preferences.isVisible == true }
+        )
+        dockIconVisibility = dockVisibility
+        preferences.onWindowDidLeaveForeground = { [weak dockVisibility] in
+            dockVisibility?.flushPendingAccessoryHide()
+        }
 
         let opensPreferences = ProcessInfo.processInfo.arguments.contains("--settings")
         let startupDirectory = opensPreferences || settings.opensClipboardAtStartup ? nil : controller.browser.directory
@@ -88,7 +104,21 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuItemValidation {
     }
 
     func applicationShouldTerminate(_ sender: NSApplication) -> NSApplication.TerminateReply {
-        if updates.deferQuitForUpdateCancellation({ sender.reply(toApplicationShouldTerminate: true) }) {
+        func replyWhenReady() {
+            let decision = applicationShouldTerminate(sender)
+            if decision == .terminateNow {
+                sender.reply(toApplicationShouldTerminate: true)
+            } else if decision == .terminateCancel {
+                pendingUninstall?.cancel()
+                pendingUninstall = nil
+                sender.reply(toApplicationShouldTerminate: false)
+            }
+        }
+        if let progress = controller.browser.trashProgress {
+            progress.onFinish = replyWhenReady
+            return .terminateLater
+        }
+        if updates.deferQuitForUpdateCancellation(replyWhenReady) {
             return .terminateLater
         }
         return .terminateNow
@@ -96,8 +126,21 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuItemValidation {
 
     func applicationWillTerminate(_ notification: Notification) {
         updates.stop()
+        controller.stop()
         controller.clipboardHistory.finishSaving()
         globalHotKeys?.stop()
+        // The helper reads this confirmation and waits for EOF when our process exits.
+        pendingUninstall?.confirm()
+    }
+
+    private func uninstall() throws {
+        guard pendingUninstall == nil else { return }
+        guard !controller.browser.isUpdatingFiles, !updates.manualCheckUnavailable else {
+            throw AppUninstaller.Failure(L10n.text("請等候檔案操作或更新完成，或取消更新後再解除安裝。"))
+        }
+        pendingUninstall = try AppUninstaller.prepare(installedBundle: installedBundle, language: settings.interfaceLanguage)
+        updates.stopForUninstall()
+        NSApp.terminate(nil)
     }
 
     private func configureStatusItem() {
@@ -194,22 +237,8 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuItemValidation {
     }
 
     @objc private func showAbout() {
-        let bundle = Bundle.main
-        let credits = NSMutableAttributedString(string: "GitHub", attributes: [.link: GitHubRelease.repositoryURL])
-        if let minimum = bundle.object(forInfoDictionaryKey: "LSMinimumSystemVersion") as? String {
-            credits.append(NSAttributedString(string: "\n" + L10n.text("macOS %@ 或更新版本", minimum)))
-        }
-        let paragraph = NSMutableParagraphStyle()
-        paragraph.alignment = .center
-        credits.addAttributes([.paragraphStyle: paragraph, .font: NSFont.systemFont(ofSize: NSFont.smallSystemFontSize)],
-                              range: NSRange(location: 0, length: credits.length))
-
-        NSApp.activate()
-        NSApp.orderFrontStandardAboutPanel(options: [
-            .applicationIcon: NSWorkspace.shared.icon(forFile: bundle.bundlePath),
-            .version: "",
-            .credits: credits
-        ])
+        settings.preferencesPage = .about
+        preferences.show()
     }
 
     @objc private func showPanel() {

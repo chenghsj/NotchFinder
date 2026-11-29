@@ -16,6 +16,7 @@ if [[ ! "$NAME" =~ ^NotchFinder-([0-9]+\.[0-9]+\.[0-9]+)-(arm64|universal)\.dmg$
   exit 2
 fi
 VERSION="${BASH_REMATCH[1]}"
+ARCH="${BASH_REMATCH[2]}"
 RELEASES=https://github.com/chenghsj/NotchFinder/releases
 DOWNLOAD="$RELEASES/download/v$VERSION"
 
@@ -89,7 +90,7 @@ SIGNATURE="$(/usr/bin/xmllint --nonet --xpath 'string(//enclosure/@*[local-name(
 printf '%s\n' "$SIGNATURE" > "$DMG.sig"
 INSTALL_DIR="$(dirname "$DMG")/${NAME%.dmg}"
 mkdir -p "$INSTALL_DIR"
-INSTALL_DMG="$INSTALL_DIR/NotchFinder-arm64.dmg"
+INSTALL_DMG="$INSTALL_DIR/NotchFinder-$ARCH.dmg"
 cp "$STAGE/archives/$NAME" "$INSTALL_DMG"
 cp "$FEED" "$PROJECT_DIR/updates/preview.xml"
 printf 'Upload to the v%s draft release:\n' "$VERSION"

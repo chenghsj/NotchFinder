@@ -1,13 +1,14 @@
 import Foundation
 
 struct ClipboardHistoryStore: Sendable {
+    static let supportFolderName = "Notch Finder"
     static let defaultURL: URL = {
         let directory: URL
         if let testDirectory = ProcessInfo.processInfo.environment["NOTCH_FINDER_TEST_DATA_DIR"] {
             directory = URL(filePath: testDirectory, directoryHint: .isDirectory)
         } else {
             directory = URL.applicationSupportDirectory
-                .appending(path: "Notch Finder", directoryHint: .isDirectory)
+                .appending(path: supportFolderName, directoryHint: .isDirectory)
                 .appending(path: "Clipboard History", directoryHint: .isDirectory)
         }
         return directory.appending(path: "History.plist", directoryHint: .notDirectory)
@@ -38,6 +39,11 @@ struct ClipboardHistoryStore: Sendable {
         let copiedAt: Date
         let kind: Kind
         let byteCount: Int
+        let isPinned: Bool
+
+        private enum CodingKeys: String, CodingKey {
+            case id, copiedAt, kind, byteCount, isPinned
+        }
 
         init?(entry: ClipboardHistory.Entry) {
             switch entry.contents {
@@ -49,6 +55,16 @@ struct ClipboardHistoryStore: Sendable {
             id = entry.id
             copiedAt = entry.copiedAt
             byteCount = entry.contents.byteCount
+            isPinned = entry.isPinned
+        }
+
+        init(from decoder: any Decoder) throws {
+            let container = try decoder.container(keyedBy: CodingKeys.self)
+            id = try container.decode(UUID.self, forKey: .id)
+            copiedAt = try container.decode(Date.self, forKey: .copiedAt)
+            kind = try container.decode(Kind.self, forKey: .kind)
+            byteCount = try container.decode(Int.self, forKey: .byteCount)
+            isPinned = try container.decodeIfPresent(Bool.self, forKey: .isPinned) ?? false
         }
     }
 
@@ -86,7 +102,8 @@ struct ClipboardHistoryStore: Sendable {
                   let payload = onDisk[record.id] else { continue }
             do {
                 let contents = try readPayload(at: payload, record: record)
-                entries.append(ClipboardHistory.Entry(id: record.id, copiedAt: record.copiedAt, contents: contents))
+                entries.append(ClipboardHistory.Entry(id: record.id, copiedAt: record.copiedAt,
+                                                      contents: contents, isPinned: record.isPinned))
                 ids.insert(record.id)
                 remaining -= record.byteCount
             } catch let error as CocoaError where Self.isMissing(error) || error.code == .fileReadCorruptFile {

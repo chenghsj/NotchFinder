@@ -1,6 +1,61 @@
 import AppKit
 import Carbon.HIToolbox
-import QuickLookUI
+
+@MainActor
+struct PanelFocusDesktop {
+    struct Application {
+        let isRunning: @MainActor () -> Bool
+        let activate: @MainActor () -> Void
+    }
+
+    var isCurrentAppActive: () -> Bool
+    var frontmostApplication: () -> Application?
+    var activateCurrentApp: () -> Void
+    var isMouseButtonDown: () -> Bool
+    var isWindowTopmost: (_ panel: NSWindow, _ point: NSPoint) -> Bool
+    var dragPasteboardHasFiles: (_ idleChangeCount: inout Int?) -> Bool = { idleChangeCount in
+        let pasteboard = NSPasteboard(name: .drag)
+        let current = pasteboard.changeCount
+        guard let baseline = idleChangeCount else {
+            idleChangeCount = current
+            return false
+        }
+        guard current != baseline else { return false }
+        return pasteboard.canReadObject(forClasses: [NSURL.self], options: [.urlReadingFileURLsOnly: true])
+    }
+
+    static var live: Self {
+        let isBundledApp = Bundle.main.bundleURL.pathExtension == "app"
+        return Self(
+            isCurrentAppActive: {
+                guard isBundledApp else { return true }
+                return NSWorkspace.shared.frontmostApplication?.processIdentifier == ProcessInfo.processInfo.processIdentifier
+            },
+            frontmostApplication: {
+                guard isBundledApp,
+                      let app = NSWorkspace.shared.frontmostApplication,
+                      app.processIdentifier != ProcessInfo.processInfo.processIdentifier,
+                      app.activationPolicy == .regular,
+                      !app.isTerminated else { return nil }
+                return Application(
+                    isRunning: { !app.isTerminated },
+                    activate: {
+                        NSApp.yieldActivation(to: app)
+                        _ = app.activate(options: [])
+                    }
+                )
+            },
+            activateCurrentApp: {
+                if isBundledApp { NSApp.activate() }
+            },
+            isMouseButtonDown: { NSEvent.pressedMouseButtons != 0 },
+            isWindowTopmost: { panel, point in
+                panel.frame.contains(point)
+                    && NSWindow.windowNumber(at: point, belowWindowWithWindowNumber: 0) == panel.windowNumber
+            }
+        )
+    }
+}
 
 @MainActor
 final class NotchController: NSObject {
@@ -15,6 +70,7 @@ final class NotchController: NSObject {
     var browser: FileBrowser { tabs.active.browser }
     private let settings: NotchSettings
     private let shortcuts: PanelShortcuts
+    private let focusDesktop: PanelFocusDesktop
     var openSettings: (() -> Void)?
     private var displays: [Display] = []
     private var panel: NotchPanel?
@@ -23,6 +79,16 @@ final class NotchController: NSObject {
     private var visibility = PanelVisibility()
     private var preferredPanelSize: CGSize
     private var sizeBeforeResize: CGSize?
+    private var hoverTimer: Timer?
+    private var isStarted = false
+    private var isScreenAsleep = false
+    private var previousApplication: PanelFocusDesktop.Application?
+    private var focusedByHover = false
+    private var pendingFocusRestore = false
+    private var wasPointerInHoverFocusRegion = false
+    private var hoverFocusSuppressedOrigin: NSPoint?
+    private var idleDragChangeCount: Int?
+    var isHoverPollingActive: Bool { hoverTimer != nil }
     private lazy var clipboardPaste = ClipboardPaste(history: clipboardHistory, desktop: .live, folder: { [weak self] in
         guard let self, browser.isBrowsingFolder else { return nil }
         let browser = browser
@@ -31,25 +97,30 @@ final class NotchController: NSObject {
             tabs.closeClipboard()
             browser.pasteItems(urls, cleanupInstaller: settings.cleansDiskImageAfterInstall)
         }
-    }, dismissPanel: { [weak self] in self?.dismiss() })
+    }, dismissPanel: { [weak self] in self?.dismiss(restoreFocus: false) })
 
     init(settings: NotchSettings = NotchSettings(), shortcuts: PanelShortcuts = PanelShortcuts(),
-         clipboardHistory: ClipboardHistory = ClipboardHistory()) {
+         clipboardHistory: ClipboardHistory = ClipboardHistory(),
+         focusDesktop: PanelFocusDesktop = .live) {
         self.settings = settings
         self.shortcuts = shortcuts
         self.clipboardHistory = clipboardHistory
+        self.focusDesktop = focusDesktop
         tabs = BrowserTabs(initialDirectory: settings.startDirectory, settings: settings,
                            clipboardHistory: clipboardHistory)
         preferredPanelSize = settings.remembersSize
             ? NotchGeometry.savedPanelSize(in: settings.defaults) : NotchGeometry.defaultPanelSize
         super.init()
         browser.onPreview = { [weak self] items in self?.panel?.preview.show(items) }
+        browser.onConfirmDeleteImmediately = { [weak self] items in self?.confirmDeleteImmediately(items) }
         tabs.onLeaveFileContent = { [weak self] in self?.panel?.preview.close() }
     }
 
     func start() {
+        isStarted = true
         NSApp.appearance = settings.appearance.colorMode.appearance
         settings.colorModeDidChange = { NSApp.appearance = $0.appearance }
+        settings.hoverPreferencesDidChange = { [weak self] in self?.updateHoverTimer() }
         clipboardHistory.resumeIfEnabled()
         if settings.opensClipboardAtStartup { tabs.showClipboard() }
         updateDisplays()
@@ -63,10 +134,31 @@ final class NotchController: NSObject {
         let workspace = NSWorkspace.shared.notificationCenter
         workspace.addObserver(self, selector: #selector(workspaceDidActivateApplication(_:)),
                               name: NSWorkspace.didActivateApplicationNotification, object: nil)
+        workspace.addObserver(self, selector: #selector(workspaceScreensDidSleep(_:)),
+                              name: NSWorkspace.screensDidSleepNotification, object: nil)
+        workspace.addObserver(self, selector: #selector(workspaceScreensDidWake(_:)),
+                              name: NSWorkspace.screensDidWakeNotification, object: nil)
         for event in [NSWorkspace.didMountNotification, NSWorkspace.didUnmountNotification, NSWorkspace.didRenameVolumeNotification] {
             workspace.addObserver(self, selector: #selector(workspaceVolumeDidChange(_:)), name: event, object: nil)
         }
 
+        updateHoverTimer()
+    }
+
+    func stop() {
+        isStarted = false
+        hoverTimer?.invalidate()
+        hoverTimer = nil
+    }
+
+    private func updateHoverTimer() {
+        let needsPolling = isStarted && !isScreenAsleep && (settings.hoverEnabled || currentDisplay != nil)
+        guard needsPolling else {
+            hoverTimer?.invalidate()
+            hoverTimer = nil
+            return
+        }
+        guard hoverTimer == nil else { return }
         // Sample pointer location without installing an event tap or a window over the menu bar.
         let timer = Timer(timeInterval: 0.05, repeats: true) { [weak self] _ in
             MainActor.assumeIsolated { self?.updateHover(at: NSEvent.mouseLocation) }
@@ -74,11 +166,13 @@ final class NotchController: NSObject {
         timer.tolerance = 0.01
         RunLoop.main.add(timer, forMode: .common)
         RunLoop.main.add(timer, forMode: .eventTracking)
+        hoverTimer = timer
     }
 
     func showPanel(focus: Bool = false) {
         let pointer = NSEvent.mouseLocation
         if let display = displays.first(where: { $0.screen.frame.contains(pointer) }) ?? displays.first {
+            if focus { recordExplicitFocus() }
             present(on: display, manually: true, bringToFront: focus)
             if focus { panel?.focusForInteraction() }
         }
@@ -106,7 +200,7 @@ final class NotchController: NSObject {
 
     func prepareToShowPreferences() {
         panel?.preview.close()
-        if !settings.panelPinned { dismiss(animated: false) }
+        if !settings.panelPinned { dismiss(animated: false, restoreFocus: false) }
     }
 
     func setForegroundPreferencesWindow(_ window: NSWindow?) {
@@ -156,21 +250,41 @@ final class NotchController: NSObject {
 
     @objc private func workspaceDidActivateApplication(_ notification: Notification) {
         guard let active = notification.userInfo?[NSWorkspace.applicationUserInfoKey] as? NSRunningApplication,
-              active.processIdentifier != ProcessInfo.processInfo.processIdentifier else { return }
+              active.processIdentifier != ProcessInfo.processInfo.processIdentifier else {
+            pendingFocusRestore = false
+            return
+        }
+        handleExternalApplicationActivated(at: NSEvent.mouseLocation)
+    }
+
+    func handleExternalApplicationActivated(at pointer: NSPoint) {
+        let wasRestoring = pendingFocusRestore
+        pendingFocusRestore = false
+        focusedByHover = false
+        previousApplication = nil
         setForegroundPreferencesWindow(nil)
+        if !wasRestoring, let panel, let currentDisplay,
+           panel.isTopWindow(at: pointer) || currentDisplay.trigger?.contains(pointer) == true {
+            hoverFocusSuppressedOrigin = pointer
+        }
+    }
+
+    @objc private func workspaceScreensDidSleep(_ notification: Notification) {
+        isScreenAsleep = true
+        updateHoverTimer()
+    }
+
+    @objc private func workspaceScreensDidWake(_ notification: Notification) {
+        isScreenAsleep = false
+        updateHoverTimer()
     }
 
     @objc private func updateDisplays() {
         finishResize()
-        let screens = NSScreen.screens
-        let notches = screens.map { NotchGeometry(screen: $0) }
-        let useTopCenter = notches.allSatisfy { $0 == nil }
-        displays = zip(screens, notches).enumerated().map { index, pair in
-            let (screen, notch) = pair
-            let fallback = useTopCenter && index == 0
-                ? NotchGeometry.topCenterTrigger(frame: screen.frame, visibleFrame: screen.visibleFrame)
-                : nil
-            return Display(screen: screen, notch: notch, trigger: notch?.trigger ?? fallback)
+        displays = NSScreen.screens.map { screen in
+            let notch = NotchGeometry(screen: screen)
+            let trigger = NotchGeometry.trigger(frame: screen.frame, visibleFrame: screen.visibleFrame, notch: notch)
+            return Display(screen: screen, notch: notch, trigger: trigger)
         }
         if currentDisplay != nil {
             showPanel()
@@ -181,32 +295,127 @@ final class NotchController: NSObject {
 
     func updateHover(at pointer: NSPoint) {
         let display = currentDisplay ?? displays.first { $0.trigger?.contains(pointer) == true }
+        let mouseDown = focusDesktop.isMouseButtonDown()
+        if !mouseDown {
+            idleDragChangeCount = NSPasteboard(name: .drag).changeCount
+        }
+        let insideTrigger = (settings.hoverEnabled || currentDisplay != nil) && display?.trigger?.contains(pointer) == true
+        let draggingFiles = mouseDown && currentDisplay == nil && insideTrigger
+            && focusDesktop.dragPasteboardHasFiles(&idleDragChangeCount)
+        let trackingEvents = RunLoop.main.currentMode == .eventTracking
+        let automaticHide = settings.autoHide && !settings.panelPinned && panel?.attachedSheet == nil
+        let overPanelWindow: () -> Bool = { [weak self] in
+            guard let panel = self?.panel else { return false }
+            return panel.isTopWindow(at: pointer)
+        }
         let event = visibility.update(PanelVisibility.Sample(
             now: ProcessInfo.processInfo.systemUptime,
-            insideTrigger: (settings.hoverEnabled || currentDisplay != nil) && display?.trigger?.contains(pointer) == true,
+            insideTrigger: insideTrigger,
             insideAnyTrigger: displays.contains { $0.trigger?.contains(pointer) == true },
             insidePanel: currentDisplay != nil && panel?.frame.insetBy(dx: -5, dy: -5).contains(pointer) == true,
-            mouseDown: NSEvent.pressedMouseButtons != 0,
-            trackingEvents: RunLoop.main.currentMode == .eventTracking,
+            mouseDown: mouseDown,
+            draggingFiles: draggingFiles,
+            trackingEvents: trackingEvents,
             resizing: sizeBeforeResize != nil,
-            editing: browser.editing != nil,
+            editing: browser.editing != nil || browser.inspectedItems != nil,
             previewVisible: panel?.preview.isVisible == true,
-            automaticHide: settings.autoHide && !settings.panelPinned && panel?.attachedSheet == nil,
+            automaticHide: automaticHide,
             showDelay: settings.hoverDelay,
             hideDelay: settings.hideDelay
-        )) {
-            guard let panel else { return false }
-            return NSWindow.windowNumber(at: pointer, belowWindowWithWindowNumber: 0) == panel.windowNumber
-        }
+        ), pointerIsOverPanelWindow: overPanelWindow)
 
         switch event {
         case .show:
-            if let display { present(on: display, manually: false) }
+            if let display {
+                if draggingFiles && tabs.showsClipboard {
+                    tabs.closeClipboard()
+                }
+                present(on: display, manually: false)
+                wasPointerInHoverFocusRegion = true
+                hoverFocusSuppressedOrigin = nil
+                if let panel, !mouseDown, !trackingEvents { focusPanelFromHover(panel) }
+            }
         case .hide(let suppressUntilExit):
             dismiss(suppressUntilExit: suppressUntilExit)
         case nil:
-            break
+            guard let panel, let currentDisplay else {
+                wasPointerInHoverFocusRegion = false
+                return
+            }
+            let inRegion = overPanelWindow() || currentDisplay.trigger?.contains(pointer) == true
+            let enteredRegion = inRegion && !wasPointerInHoverFocusRegion
+            wasPointerInHoverFocusRegion = inRegion
+            if inRegion {
+                if let origin = hoverFocusSuppressedOrigin,
+                   hypot(pointer.x - origin.x, pointer.y - origin.y) >= 4 {
+                    hoverFocusSuppressedOrigin = nil
+                }
+                if !mouseDown, !trackingEvents, hoverFocusSuppressedOrigin == nil,
+                   enteredRegion || !focusDesktop.isCurrentAppActive() || pendingFocusRestore
+                    || (!panel.isKeyWindow && !panel.preview.isVisible) {
+                    focusPanelFromHover(panel)
+                }
+            } else {
+                hoverFocusSuppressedOrigin = nil
+                if !automaticHide, !mouseDown, !trackingEvents,
+                   !panel.frame.insetBy(dx: -5, dy: -5).contains(pointer) {
+                    restorePreviousApplicationIfNeeded(onlyIfHovered: true)
+                }
+            }
         }
+    }
+
+    private func canFocusPanelOnHover(_ panel: NotchPanel) -> Bool {
+        currentDisplay != nil && panel.isVisible && !panel.ignoresMouseEvents
+            && foregroundPreferencesWindow == nil && panel.attachedSheet == nil
+            && NSApp.modalWindow == nil && sizeBeforeResize == nil
+    }
+
+    private func focusPanelFromHover(_ panel: NotchPanel) {
+        guard canFocusPanelOnHover(panel) else { return }
+        if !focusDesktop.isCurrentAppActive() || pendingFocusRestore {
+            if previousApplication == nil {
+                previousApplication = focusDesktop.frontmostApplication()
+            }
+            clipboardPaste.captureTarget()
+            focusedByHover = true
+            pendingFocusRestore = false
+            focusDesktop.activateCurrentApp()
+            if !panel.isKeyWindow { panel.makeKey() }
+        } else if !panel.isKeyWindow && !panel.preview.isVisible && NSApp.keyWindow == nil {
+            panel.makeKey()
+        }
+    }
+
+    private func recordExplicitFocus() {
+        if (!focusDesktop.isCurrentAppActive() || pendingFocusRestore) && previousApplication == nil {
+            previousApplication = focusDesktop.frontmostApplication()
+        }
+        focusedByHover = false
+        pendingFocusRestore = false
+        hoverFocusSuppressedOrigin = nil
+    }
+
+    private func restorePreviousApplicationIfNeeded(onlyIfHovered: Bool) {
+        if onlyIfHovered {
+            guard focusedByHover,
+                  let panel,
+                  !panel.isEditingText,
+                  browser.editing == nil,
+                  !panel.preview.isVisible,
+                  panel.attachedSheet == nil else { return }
+        }
+        let target = previousApplication
+        previousApplication = nil
+        focusedByHover = false
+        hoverFocusSuppressedOrigin = nil
+        guard foregroundPreferencesWindow == nil,
+              NSApp.modalWindow == nil,
+              focusDesktop.isCurrentAppActive(),
+              let target,
+              target.isRunning() else { return }
+        pendingFocusRestore = true
+        target.activate()
     }
 
     private func present(on display: Display, manually: Bool, bringToFront: Bool = false) {
@@ -218,6 +427,7 @@ final class NotchController: NSObject {
             if !settings.remembersSize { preferredPanelSize = NotchGeometry.defaultPanelSize }
         }
         currentDisplay = display
+        updateHoverTimer()
         visibility.didShow(manually: manually)
         tabs.setPanelVisible(true)
 
@@ -230,7 +440,7 @@ final class NotchController: NSObject {
             orderPanel(panel, behind: foregroundPreferencesWindow)
         } else {
             panel.orderFrontRegardless()
-            if opening { panel.makeKey() }
+            if opening && (manually || !focusDesktop.isMouseButtonDown()) { panel.makeKey() }
         }
         panel.startHistoryEventMonitor()
         if opening || frameChanged || !wasVisible {
@@ -240,15 +450,24 @@ final class NotchController: NSObject {
         }
     }
 
-    private func dismiss(suppressUntilExit: Bool = true, animated: Bool = true) {
+    private func dismiss(suppressUntilExit: Bool = true, animated: Bool = true, restoreFocus: Bool = true) {
         guard currentDisplay != nil, let panel else { return }
         if let sheet = panel.attachedSheet { panel.endSheet(sheet, returnCode: .cancel) }
         finishResize()
         currentDisplay = nil
+        wasPointerInHoverFocusRegion = false
+        hoverFocusSuppressedOrigin = nil
+        updateHoverTimer()
         tabs.setPanelVisible(false)
         settings.panelPinned = false
         visibility.didHide(suppressUntilExit: suppressUntilExit)
         panel.preview.close()
+        if restoreFocus {
+            restorePreviousApplicationIfNeeded(onlyIfHovered: false)
+        } else {
+            previousApplication = nil
+            focusedByHover = false
+        }
 
         panel.animatedContent.setExpanded(false, animated: animated, speed: settings.animation) { [weak panel] in
             panel?.orderOut(nil)
@@ -297,7 +516,7 @@ final class NotchController: NSObject {
         }
     }
 
-    fileprivate func dispatchShortcut(_ event: NSEvent, editingText: Bool) -> Bool {
+    private func dispatchShortcut(_ event: NSEvent, editingText: Bool) -> Bool {
         guard let command = shortcuts.command(for: event) else {
             return !editingText && handleGalleryArrow(event)
         }
@@ -330,7 +549,7 @@ final class NotchController: NSObject {
         case .settings: showSettings()
         case .close: closeOrCancel()
         case .pin: settings.panelPinned.toggle()
-        case .back: navigateBack()
+        case .back: tabs.goBack()
         case .forward: tabs.goForward()
         case .parent: tabs.goUp()
         case .goToFolder: browser.beginEditing(.goToFolder)
@@ -342,15 +561,28 @@ final class NotchController: NSObject {
         case .open: browser.openItems(selection)
         case .preview:
             panel?.togglePreview()
+        case .getInfo:
+            browser.showInfo(selection)
         case .selectAll: browser.selectAll()
         case .copy: browser.copyItems(selection)
         case .paste: browser.pasteItems(cleanupInstaller: settings.cleansDiskImageAfterInstall)
+        case .duplicate: browser.duplicateItems(selection)
         case .copyPath: browser.copyPaths(selection)
         case .reveal: browser.revealInFinder(selection)
         case .rename:
-            if selection.count == 1, let item = selection.first { browser.beginEditing(.rename(item)) }
-        case .newFolder: browser.beginEditing(.createFolder)
-        case .trash: browser.trashItems(selection)
+            if !browser.showsTrash, selection.count == 1, let item = selection.first { browser.beginEditing(.rename(item)) }
+        case .newFolder:
+            if !browser.showsTrash { browser.beginEditing(.createFolder) }
+        case .newTag:
+            if !browser.showsTrash { browser.beginEditing(.createTag(selection)) }
+        case .trash:
+            if browser.showsTrash {
+                if browser.canPutBack(selection) { browser.putBackItems(selection) }
+            } else {
+                browser.trashItems(selection)
+            }
+        case .deleteImmediately:
+            browser.requestDeleteImmediately(selection)
         case .newTab: tabs.add()
         case .closeTab:
             if tabs.items.count > 1 { tabs.close(tabs.active.id) }
@@ -363,11 +595,6 @@ final class NotchController: NSObject {
         return true
     }
 
-    private func navigateBack() {
-        if tabs.showsClipboard { tabs.closeClipboard() }
-        else { browser.goBack() }
-    }
-
     private func handleGalleryArrow(_ event: NSEvent) -> Bool {
         guard !tabs.showsClipboard, panel?.preview.isVisible != true, !(panel?.firstResponder is NSSlider),
               event.modifierFlags.intersection([.command, .control, .shift, .option]).isEmpty,
@@ -377,6 +604,7 @@ final class NotchController: NSObject {
 
     private func closeOrCancel() {
         if panel?.preview.isVisible == true { panel?.preview.close(animated: true) }
+        else if browser.inspectedItems != nil { browser.dismissInfo() }
         else if browser.editing != nil { browser.cancelEditing() }
         else if tabs.showsClipboard { tabs.closeClipboard() }
         else { dismiss() }
@@ -393,6 +621,35 @@ final class NotchController: NSObject {
         openSettings?()
     }
 
+    private func confirmDeleteImmediately(_ items: Set<URL>) {
+        guard let panel, panel.isVisible, panel.attachedSheet == nil,
+              !items.isEmpty, !browser.isUpdatingFiles else { return }
+        let entries = browser.entries(matching: items)
+        guard !entries.isEmpty else { return }
+        panel.preview.close()
+        panel.focusForInteraction()
+
+        let alert = NSAlert()
+        alert.alertStyle = .warning
+        if entries.count == 1, let single = entries.first {
+            alert.messageText = L10n.text("要立即刪除「%@」嗎？", single.name)
+        } else {
+            alert.messageText = L10n.text("要立即刪除這 %@ 個項目嗎？", entries.count.formatted(.number.locale(L10n.locale)))
+        }
+        alert.informativeText = L10n.text("所選項目將立即永久刪除。此操作無法復原。")
+        let delete = alert.addButton(withTitle: L10n.text("立即刪除"))
+        delete.hasDestructiveAction = true
+        delete.keyEquivalent = ""
+        alert.addButton(withTitle: L10n.text("取消")).keyEquivalent = "\u{1b}"
+        let targets = Set(entries.map(\.url))
+        let targetTab = tabs.active.id
+        alert.beginSheetModal(for: panel) { [weak self] response in
+            guard response == .alertFirstButtonReturn, let self else { return }
+            tabs.select(targetTab)
+            browser.deleteItemsImmediately(targets)
+        }
+    }
+
     private func confirmEmptyTrash() {
         guard let panel, panel.isVisible, panel.attachedSheet == nil,
               let directory = browser.sidebar.trashDirectory, !browser.isUpdatingFiles else { return }
@@ -402,7 +659,7 @@ final class NotchController: NSObject {
         let alert = NSAlert()
         alert.alertStyle = .warning
         alert.messageText = L10n.text("要清空垃圾桶嗎？")
-        alert.informativeText = L10n.text("這會永久刪除本機垃圾桶中的所有項目，包括隱藏項目。此操作無法復原。")
+        alert.informativeText = L10n.text("這會永久刪除本機垃圾桶中的所有項目，包括隱藏項目及你已鎖定的 App。此操作無法復原。")
         let empty = alert.addButton(withTitle: L10n.text("清空垃圾桶"))
         empty.hasDestructiveAction = true
         empty.keyEquivalent = ""
@@ -432,6 +689,25 @@ final class NotchController: NSObject {
             onFileDragEnded: { [weak self] in self?.fileDragEnded() }
         ))
         panel.beforeActivating = { [weak self] in self?.clipboardPaste.captureTarget() }
+        panel.onExplicitFocus = { [weak self] in self?.recordExplicitFocus() }
+        panel.isWindowTopmost = focusDesktop.isWindowTopmost
+        panel.isInsideTrigger = { [weak self] point in
+            self?.currentDisplay?.trigger?.contains(point) == true
+        }
+        panel.animatedContent.onPointerHover = { [weak self] in
+            guard let self, isStarted, !isScreenAsleep else { return }
+            updateHover(at: NSEvent.mouseLocation)
+        }
+        panel.auxiliaryHistoryKeyAction = { [weak self] event in
+            guard let self, currentDisplay != nil, shortcuts.recording == nil,
+                  let command = shortcuts.command(for: event),
+                  command == .back || command == .forward else { return false }
+            if !event.isARepeat {
+                if command == .forward { tabs.goForward() }
+                else { tabs.goBack() }
+            }
+            return true
+        }
         panel.onEmptyTableClick = { [weak self] in
             guard let self, !tabs.showsClipboard else { return false }
             browser.selectItems([])
@@ -445,7 +721,7 @@ final class NotchController: NSObject {
         panel.onNavigateHistory = { [weak self] forward in
             guard let self, currentDisplay != nil else { return false }
             if forward { tabs.goForward() }
-            else { navigateBack() }
+            else { tabs.goBack() }
             return true
         }
         panel.title = "Notch Finder"
@@ -468,463 +744,11 @@ final class NotchController: NSObject {
         }
         panel.onDismiss = { [weak self] in
             guard let self else { return }
-            if self.browser.editing != nil || self.panel?.preview.isVisible == true
+            if self.browser.editing != nil || self.browser.inspectedItems != nil || self.panel?.preview.isVisible == true
                 || self.shortcuts[.close].matches(PanelCommand.close.defaultShortcut) {
                 self.closeOrCancel()
             }
         }
         return panel
-    }
-}
-
-@MainActor
-final class NotchPanel: NSPanel, FilePreviewWindows, @preconcurrency QLPreviewPanelDataSource, @preconcurrency QLPreviewPanelDelegate {
-    let animatedContent: AnimatedPanelView
-    private let quickLookSources: QuickLookSources
-    var onDismiss: (() -> Void)?
-    var beforeActivating: (() -> Void)?
-    var onMouseDown: (() -> Void)?
-    var onFileListHeaderPress: (() -> Void)?
-    var onNavigateHistory: ((_ forward: Bool) -> Bool)?
-    var onEmptyTableClick: (() -> Bool)?
-    var keyAction: ((NSEvent, Bool) -> Bool)?
-    var previewKeyCommand: ((NSEvent) -> PanelCommand?)?
-    private var previewItems: [URL] = []
-    private let tabs: BrowserTabs
-    private let settings: NotchSettings
-    private(set) lazy var preview = FilePreviewSession(windows: self)
-    private var isOpeningNativePreviewWithoutItems = false
-    private weak var previewWindow: QLPreviewPanel?
-    private var folderPreviewWindow: FolderPreviewPanel?
-    private var recentlyClosedFolder: (url: URL, time: TimeInterval)?
-    private var reselectedFolderAfterPreview: URL?
-    private var historyEventMonitor: Any?
-    private var globalHistoryMonitor: Any?
-    private var previewEventMonitor: Any?
-    private var forwardingPreviewClick = false
-    private var nativeCloseButtonAction: (button: NSButton, target: AnyObject?, action: Selector?)?
-
-    var canPresent: Bool { isVisible }
-    var visibleFolder: URL? {
-        guard let folderPreviewWindow, folderPreviewWindow.isVisible else { return nil }
-        return folderPreviewWindow.folderURL
-    }
-    var folderIsClosing: Bool { folderPreviewWindow?.ignoresMouseEvents == true }
-    var nativeState: FilePreviewSession.NativeState {
-        guard let previewWindow else { return .closed }
-        if previewWindow.ignoresMouseEvents { return .closing }
-        return previewWindow.isVisible ? .open : .closed
-    }
-
-    init(rootView: BrowserPanel) {
-        tabs = rootView.tabs
-        settings = rootView.settings
-        quickLookSources = rootView.quickLookSources
-        animatedContent = AnimatedPanelView(rootView: rootView)
-        super.init(
-            contentRect: NSRect(origin: .zero, size: NotchGeometry.defaultPanelSize),
-            styleMask: [.borderless, .nonactivatingPanel],
-            backing: .buffered,
-            defer: false
-        )
-        contentView = animatedContent
-    }
-
-    @available(*, unavailable)
-    required init?(coder: NSCoder) { nil }
-
-    override var canBecomeKey: Bool { true }
-    override var canBecomeMain: Bool { true }
-
-    func startHistoryEventMonitor() {
-        guard historyEventMonitor == nil else { return }
-        // Mouse drivers may send navigation gestures to the foreground app while our panel is pinned.
-        globalHistoryMonitor = NSEvent.addGlobalMonitorForEvents(matching: [.otherMouseDown, .swipe]) { [weak self] event in
-            guard let self, isVisible, !ignoresMouseEvents,
-                  isTopWindow(at: NSEvent.mouseLocation), handleHistoryEvent(event) else { return }
-            onMouseDown?()
-        }
-        // AppKit may receive these events without assigning them to a window.
-        historyEventMonitor = NSEvent.addLocalMonitorForEvents(matching: [.otherMouseDown, .swipe]) { [weak self] event in
-            guard let self, event.windowNumber == 0, isVisible, !ignoresMouseEvents else { return event }
-            let point = event.type == .swipe ? NSEvent.mouseLocation : event.locationInWindow
-            guard isTopWindow(at: point), handleHistoryEvent(event) else { return event }
-            if event.type == .otherMouseDown { onMouseDown?() }
-            return nil
-        }
-    }
-
-    private func isTopWindow(at point: NSPoint) -> Bool {
-        frame.contains(point) && NSWindow.windowNumber(at: point, belowWindowWithWindowNumber: 0) == windowNumber
-    }
-
-    override func orderOut(_ sender: Any?) {
-        if let historyEventMonitor { NSEvent.removeMonitor(historyEventMonitor) }
-        if let globalHistoryMonitor { NSEvent.removeMonitor(globalHistoryMonitor) }
-        historyEventMonitor = nil
-        globalHistoryMonitor = nil
-        super.orderOut(sender)
-    }
-
-    func focusForInteraction() {
-        if NSWorkspace.shared.frontmostApplication != .current {
-            beforeActivating?()
-            NSApp.activate()
-        }
-        if !isKeyWindow { makeKey() }
-    }
-
-    func presentFolder(_ folder: FileEntry, followingSelection: Bool) {
-        let sourceFrame: () -> NSRect = { [weak self, url = folder.url] in
-            guard let self else { return .zero }
-            return quickLookSources.screenFrame(for: url, in: self)
-        }
-        let hidden = tabs.active.browser.showsHidden
-        if let window = folderPreviewWindow, !window.ignoresMouseEvents, window.isVisible || followingSelection {
-            let resuming = !window.isVisible
-            window.updateFolder(folder, includeHidden: hidden, interfaceSize: settings.interfaceSize,
-                                sourceFrame: sourceFrame, reload: resuming)
-            if resuming {
-                window.show(above: self, animation: settings.animation, followingSelection: true, sourceFrame: sourceFrame)
-            }
-            return
-        }
-
-        folderPreviewWindow?.close()
-        let window = FolderPreviewPanel(folder: folder, includeHidden: hidden, interfaceSize: settings.interfaceSize)
-        window.commandForKey = previewKeyCommand
-        window.onDismiss = { [weak self] url in
-            self?.recentlyClosedFolder = (url, ProcessInfo.processInfo.systemUptime)
-        }
-        window.onClose = { [weak self, weak window] in
-            guard let self, folderPreviewWindow === window else { return }
-            folderPreviewWindow = nil
-        }
-        folderPreviewWindow = window
-        focusForInteraction()
-        window.show(above: self, animation: settings.animation, followingSelection: followingSelection, sourceFrame: sourceFrame)
-    }
-
-    func dismissFolder(_ disposition: FilePreviewSession.FolderDismissal) {
-        guard let window = folderPreviewWindow else { return }
-        switch disposition {
-        case .keepForSelection: window.hideForSelectionChange()
-        case .animated where window.isVisible: window.dismiss()
-        default: window.close()
-        }
-    }
-
-    func reopenFolder() { folderPreviewWindow?.toggleVisibility() }
-
-    func togglePreview() {
-        let browser = tabs.active.browser
-        if !preview.toggle(for: browser.selection) { browser.showPreview(browser.selection) }
-    }
-
-    func dismissNative(followingSelection: Bool) {
-        guard let window = previewWindow else { return }
-        window.ignoresMouseEvents = true
-        if followingSelection { window.orderOut(nil) }
-        else { window.close() }
-    }
-
-    func presentFiles(_ items: [URL], followingSelection: Bool) {
-        if nativeState == .open, let window = previewWindow {
-            if previewItems != items {
-                previewItems = items
-                reloadNativePreview(window)
-            }
-            return
-        }
-        guard let preview = QLPreviewPanel.shared() else { return }
-        previewItems = items
-        focusForInteraction()
-        if !isMainWindow { makeMain() }
-        if previewWindow === preview {
-            startPreviewEventMonitor()
-            if !followingSelection { reloadNativePreview(preview) }
-        }
-        preview.ignoresMouseEvents = false
-        if followingSelection {
-            // Quick Look can wait synchronously for the initial item while opening.
-            // Show the panel first, then load the selection through its in-place update path.
-            isOpeningNativePreviewWithoutItems = true
-            preview.orderFront(nil)
-            isOpeningNativePreviewWithoutItems = false
-            if previewWindow === preview { reloadNativePreview(preview) }
-        } else {
-            preview.makeKeyAndOrderFront(nil)
-        }
-        installNativeCloseButtonAction(for: preview)
-    }
-
-    private func reloadNativePreview(_ preview: QLPreviewPanel) {
-        preview.reloadData()
-        preview.currentPreviewItemIndex = 0
-    }
-
-    override func acceptsPreviewPanelControl(_ panel: QLPreviewPanel!) -> Bool {
-        MainActor.assumeIsolated { !previewItems.isEmpty }
-    }
-
-    override func beginPreviewPanelControl(_ panel: QLPreviewPanel!) {
-        MainActor.assumeIsolated {
-            previewWindow = panel
-            panel.dataSource = self
-            panel.delegate = self
-            startPreviewEventMonitor()
-        }
-    }
-
-    override func endPreviewPanelControl(_ panel: QLPreviewPanel!) {
-        MainActor.assumeIsolated {
-            stopPreviewEventMonitor()
-            restoreNativeCloseButtonAction()
-            panel.dataSource = nil
-            panel.delegate = nil
-            previewWindow = nil
-            previewItems = []
-            preview.nativeControlEnded { NSApp.isActive }
-        }
-    }
-
-    func numberOfPreviewItems(in panel: QLPreviewPanel!) -> Int {
-        isOpeningNativePreviewWithoutItems ? 0 : previewItems.count
-    }
-
-    func previewPanel(_ panel: QLPreviewPanel!, previewItemAt index: Int) -> (any QLPreviewItem)! {
-        guard previewItems.indices.contains(index) else { return nil }
-        return previewItems[index] as NSURL
-    }
-
-    func previewPanel(_ panel: QLPreviewPanel!, sourceFrameOnScreenFor item: (any QLPreviewItem)!) -> NSRect {
-        guard settings.animation != .off, !isOpeningNativePreviewWithoutItems,
-              !NSWorkspace.shared.accessibilityDisplayShouldReduceMotion,
-              let url = item?.previewItemURL else { return .zero }
-        return quickLookSources.screenFrame(for: url, in: self)
-    }
-
-    func windowShouldClose(_ window: NSWindow) -> Bool {
-        // Quick Look can continue receiving clicks during its closing transition.
-        window.ignoresMouseEvents = true
-        return true
-    }
-
-    func windowWillClose(_ notification: Notification) {
-        stopPreviewEventMonitor()
-        previewItems = []
-    }
-
-    private func installNativeCloseButtonAction(for preview: QLPreviewPanel) {
-        guard let button = preview.standardWindowButton(.closeButton),
-              nativeCloseButtonAction?.button !== button else { return }
-        restoreNativeCloseButtonAction()
-        // Quick Look's close button can start its animation without calling the window delegate.
-        nativeCloseButtonAction = (button, button.target, button.action)
-        button.target = self
-        button.action = #selector(closeNativePreviewFromButton(_:))
-    }
-
-    private func restoreNativeCloseButtonAction() {
-        guard let original = nativeCloseButtonAction else { return }
-        nativeCloseButtonAction = nil
-        guard original.button.target === self else { return }
-        original.button.target = original.target
-        original.button.action = original.action
-    }
-
-    @objc private func closeNativePreviewFromButton(_ sender: NSButton) {
-        preview.close()
-    }
-
-    private func startPreviewEventMonitor() {
-        guard previewEventMonitor == nil else { return }
-        let events: NSEvent.EventTypeMask = [.keyDown, .leftMouseDown, .leftMouseDragged, .leftMouseUp]
-        previewEventMonitor = NSEvent.addLocalMonitorForEvents(matching: events) { [weak self] event in
-            guard let self, let previewWindow else { return event }
-            if event.type == .keyDown {
-                return handleNativePreviewKey(event, from: event.window ?? NSApp.keyWindow) ? nil : event
-            }
-            return browserMouseEvent(event, duringZoomOf: previewWindow)
-        }
-    }
-
-    func handleNativePreviewKey(_ event: NSEvent, from target: NSWindow?) -> Bool {
-        // Keys queued during opening may still name the browser after Quick Look becomes key.
-        guard let previewWindow, let command = previewKeyCommand?(event),
-              target === previewWindow || (target === self && NSApp.keyWindow === previewWindow) else { return false }
-        if !event.isARepeat {
-            if command == .preview { togglePreview() }
-            else { preview.close() }
-        }
-        return true
-    }
-
-    private func browserMouseEvent(_ event: NSEvent, duringZoomOf preview: QLPreviewPanel) -> NSEvent {
-        // During its zoom, WindowServer can deliver clicks outside Quick Look's frame to it.
-        let point = event.cgEvent?.unflippedLocation ?? NSEvent.mouseLocation
-        if event.type == .leftMouseDown {
-            forwardingPreviewClick = event.window === preview && !preview.frame.contains(point)
-                && frame.contains(point) && isVisible && !ignoresMouseEvents
-                && NSWindow.windowNumber(at: point, belowWindowWithWindowNumber: preview.windowNumber) == windowNumber
-        }
-        guard forwardingPreviewClick else { return event }
-        if event.type == .leftMouseUp { forwardingPreviewClick = false }
-        guard event.window !== self else { return event }
-        return NSEvent.mouseEvent(with: event.type, location: convertPoint(fromScreen: point),
-                                 modifierFlags: event.modifierFlags, timestamp: event.timestamp,
-                                 windowNumber: windowNumber, context: nil, eventNumber: event.eventNumber,
-                                 clickCount: event.clickCount, pressure: event.pressure) ?? event
-    }
-
-    private func stopPreviewEventMonitor() {
-        if let previewEventMonitor { NSEvent.removeMonitor(previewEventMonitor) }
-        previewEventMonitor = nil
-        forwardingPreviewClick = false
-    }
-
-    private var isEditingText: Bool {
-        (firstResponder as? NSTextView)?.isFieldEditor == true
-    }
-
-    private func handleHistoryEvent(_ event: NSEvent) -> Bool {
-        let forward: Bool
-        switch event.type {
-        case .otherMouseDown where (3...4).contains(event.buttonNumber):
-            forward = event.buttonNumber == 4
-        case .swipe where event.deltaX != 0:
-            forward = event.deltaX < 0
-        default:
-            return false
-        }
-        return attachedSheet == nil && onNavigateHistory?(forward) == true
-    }
-
-    override func sendEvent(_ event: NSEvent) {
-        if event.type == .keyDown, keyAction?(event, isEditingText) == true { return }
-        if event.type == .leftMouseDown || event.type == .rightMouseDown || event.type == .otherMouseDown {
-            onMouseDown?()
-        }
-        if handleHistoryEvent(event) { return }
-        if event.type == .leftMouseDown {
-            let point = event.locationInWindow
-            let table = table(at: point, onHeader: onFileListHeaderPress)
-            // End the table's double-click sequence when the user dismisses a folder preview.
-            reselectedFolderAfterPreview = recentlyClosedFolder.flatMap {
-                event.timestamp - $0.time <= NSEvent.doubleClickInterval ? $0.url : nil
-            }
-            recentlyClosedFolder = nil
-            // Give the panel focus while the button is still down so this click can select the row.
-            focusForInteraction()
-            if event.clickCount == 1, !event.modifierFlags.contains(.control),
-               let source = fileDragSource(at: point, in: table) {
-                if source.entry?.canExpand == true, interactionTarget(FileDisclosureHitArea.Target.self, at: point) != nil {
-                    super.sendEvent(event)
-                    return
-                }
-                if let table, tabs.active.browser.displayMode == .list {
-                    selectFileRowOnPress(event, in: table, source: source)
-                }
-                let singleSelection = event.modifierFlags.intersection([.command, .option, .shift]).isEmpty
-                let selectForwardedItem = forwardingPreviewClick && (table == nil || singleSelection) ? source.selectOnPress : nil
-                if trackFileDrag(from: event, source: source) { return }
-                // The file view never tracked the original press in Quick Look.
-                if let selectForwardedItem { selectForwardedItem(); return }
-            }
-            if let slider = firstResponder as? NSSlider,
-               !slider.bounds.contains(slider.convert(event.locationInWindow, from: nil)) {
-                makeFirstResponder(nil)
-            }
-            if let table {
-                // Let the table process the same click that ends field editing.
-                if isEditingText { makeFirstResponder(table) }
-                let point = table.convert(event.locationInWindow, from: nil)
-                if !event.modifierFlags.contains(.control), isBlankTablePoint(point, in: table) {
-                    if let target = interactionTarget(ColumnClickTarget.Target.self, at: event.locationInWindow) {
-                        target.clearSelection()
-                        return
-                    }
-                    if onEmptyTableClick?() == true { return }
-                }
-                if !event.modifierFlags.contains(.control) {
-                    FileClickTracking.forwardToAppKit(event) { super.sendEvent(event) }
-                    return
-                }
-            }
-        }
-        if event.type == .leftMouseUp, table(at: event.locationInWindow) != nil {
-            // AppKit may deliver a deferred table press while dispatching the corresponding release.
-            FileClickTracking.forwardToAppKit(event) { super.sendEvent(event) }
-            return
-        }
-        super.sendEvent(event)
-    }
-
-    func isReselectingDismissedFolder(_ items: Set<URL>) -> Bool {
-        guard let folder = reselectedFolderAfterPreview, let event = NSApp.currentEvent,
-              event.type == .leftMouseDown || event.type == .leftMouseUp else { return false }
-        return items == [folder]
-    }
-
-    private func selectFileRowOnPress(_ event: NSEvent, in table: NSTableView, source: FileDragTarget) {
-        guard let select = source.selectOnPress, !isEditingText,
-              event.modifierFlags.intersection([.command, .shift, .option]).isEmpty else { return }
-        let tablePoint = table.convert(event.locationInWindow, from: nil)
-        let row = table.row(at: tablePoint)
-        guard row >= 0, !table.selectedRowIndexes.contains(row),
-              !isBlankTablePoint(tablePoint, in: table) else { return }
-        // Update the model and native highlight before drag tracking waits for movement or mouse-up.
-        select()
-        table.selectRowIndexes(IndexSet(integer: row), byExtendingSelection: false)
-    }
-
-    private func trackFileDrag(from mouseDown: NSEvent, source: FileDragTarget) -> Bool {
-        // Track before the table or tile handles mouseDown so it can start dragging on the first movement.
-        let mask: NSEvent.EventTypeMask = [.leftMouseDragged, .leftMouseUp]
-        let origin = mouseDown.locationInWindow
-        while isVisible {
-            let deadline = Date(timeIntervalSinceNow: FileClickTracking.checkInterval)
-            guard let event = NSApp.nextEvent(matching: mask, until: deadline, inMode: .eventTracking, dequeue: false) else {
-                if !FileClickTracking.isButtonDown { return true }
-                continue
-            }
-            if event.window !== self {
-                // Drag tracking reads directly from the queue, before local event monitors run.
-                guard forwardingPreviewClick, let previewWindow, event.window === previewWindow,
-                      let original = NSApp.nextEvent(matching: mask, until: .distantPast, inMode: .eventTracking,
-                                                     dequeue: true) else { return true }
-                let routed = browserMouseEvent(original, duringZoomOf: previewWindow)
-                guard routed.window === self else { return true }
-                NSApp.postEvent(routed, atStart: true)
-                continue
-            }
-            // Leave a normal mouseUp queued for the table or tile to finish the click.
-            if event.type == .leftMouseUp { return false }
-            _ = NSApp.nextEvent(matching: mask, until: .distantPast, inMode: .eventTracking, dequeue: true)
-            let point = event.locationInWindow
-            if hypot(point.x - origin.x, point.y - origin.y) >= 4, source.beginDrag(with: event) {
-                return true
-            }
-        }
-        return true
-    }
-
-    private func isBlankTablePoint(_ point: NSPoint, in table: NSTableView) -> Bool {
-        let index = table.row(at: point)
-        if index < 0 || table.column(at: point) < 0 { return true }
-        if let outline = table as? NSOutlineView, let item = outline.item(atRow: index) {
-            return outline.delegate?.outlineView?(outline, isGroupItem: item) == true
-                || outline.delegate?.outlineView?(outline, shouldSelectItem: item) == false
-        }
-        return table.rowView(atRow: index, makeIfNecessary: false)?.isGroupRowStyle == true
-    }
-
-    override func performKeyEquivalent(with event: NSEvent) -> Bool {
-        if keyAction?(event, isEditingText) == true { return true }
-        return super.performKeyEquivalent(with: event)
-    }
-
-    override func cancelOperation(_ sender: Any?) {
-        onDismiss?()
     }
 }

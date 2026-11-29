@@ -20,17 +20,38 @@ final class ClipboardHistory {
         let id: UUID
         var copiedAt: Date
         let contents: ClipboardContents
+        var isPinned: Bool
 
-        init(id: UUID = UUID(), copiedAt: Date, contents: ClipboardContents) {
+        init(id: UUID = UUID(), copiedAt: Date, contents: ClipboardContents, isPinned: Bool = false) {
             self.id = id
             self.copiedAt = copiedAt
             self.contents = contents
+            self.isPinned = isPinned
+        }
+
+        private enum CodingKeys: String, CodingKey {
+            case id, copiedAt, contents, isPinned
+        }
+
+        init(from decoder: any Decoder) throws {
+            let container = try decoder.container(keyedBy: CodingKeys.self)
+            id = try container.decode(UUID.self, forKey: .id)
+            copiedAt = try container.decode(Date.self, forKey: .copiedAt)
+            contents = try container.decode(ClipboardContents.self, forKey: .contents)
+            isPinned = try container.decodeIfPresent(Bool.self, forKey: .isPinned) ?? false
         }
     }
 
     enum Row: Identifiable {
         enum ID: Hashable {
             case current(Int), recorded(UUID)
+
+            var cacheKey: String {
+                switch self {
+                case .current(let count): "current:\(count)"
+                case .recorded(let id): id.uuidString
+                }
+            }
         }
 
         case current(ClipboardSnapshot)
@@ -54,6 +75,13 @@ final class ClipboardHistory {
             switch self {
             case .current(let snapshot): snapshot.copiedAt
             case .recorded(let entry): entry.copiedAt
+            }
+        }
+
+        var isPinned: Bool {
+            switch self {
+            case .current: false
+            case .recorded(let entry): entry.isPinned
             }
         }
     }
@@ -84,6 +112,7 @@ final class ClipboardHistory {
     }
     private var currentSnapshot: ClipboardSnapshot?
     @ObservationIgnored private var recordedChangeCount: Int?
+    @ObservationIgnored private var suppressedPreviewChangeCount: Int?
     @ObservationIgnored private let pasteboard: NSPasteboard
     @ObservationIgnored private let defaults: UserDefaults
     @ObservationIgnored private let store: ClipboardHistoryStore
@@ -145,6 +174,56 @@ final class ClipboardHistory {
         if isPreviewVisible { sample() }
     }
 
+    func canPin(_ row: Row) -> Bool {
+        switch row {
+        case .recorded:
+            return true
+        case .current(let snapshot):
+            return isRecording && snapshot.contents != .empty && snapshot.contents.byteCount <= ClipboardHistoryStore.maxPayloadBytes
+        }
+    }
+
+    func togglePin(_ row: Row) {
+        switch row {
+        case .recorded(let target):
+            guard let index = entries.firstIndex(where: { $0.id == target.id }) else { return }
+            entries[index].isPinned.toggle()
+            entries = retainedEntries()
+            persist()
+            scheduleExpiration()
+        case .current(let snapshot):
+            guard canPin(row) else { return }
+            if let index = entries.firstIndex(where: { $0.contents == snapshot.contents }) {
+                entries[index].isPinned.toggle()
+            } else {
+                entries.insert(Entry(copiedAt: snapshot.copiedAt, contents: snapshot.contents, isPinned: true), at: 0)
+            }
+            recordedChangeCount = snapshot.changeCount
+            entries = retainedEntries()
+            persist()
+            scheduleExpiration()
+        }
+    }
+
+    func canDelete(_ row: Row) -> Bool {
+        if case .recorded = row { return true }
+        return false
+    }
+
+    func delete(_ row: Row) {
+        guard case .recorded(let target) = row,
+              let index = entries.firstIndex(where: { $0.id == target.id }) else { return }
+        let removed = entries.remove(at: index)
+        if currentSnapshot?.contents == removed.contents {
+            let count = pasteboard.changeCount
+            currentSnapshot = nil
+            recordedChangeCount = count
+            suppressedPreviewChangeCount = count
+        }
+        persist()
+        scheduleExpiration()
+    }
+
     func isCurrent(_ snapshot: ClipboardSnapshot) -> Bool {
         snapshot.changeCount == pasteboard.changeCount
     }
@@ -201,8 +280,12 @@ final class ClipboardHistory {
         }
 
         let count = pasteboard.changeCount
+        if forcePreview || (suppressedPreviewChangeCount != nil && suppressedPreviewChangeCount != count) {
+            suppressedPreviewChangeCount = nil
+        }
         let needsRecording = isRecording && count != recordedChangeCount
-        let needsPreview = isPreviewVisible && (forcePreview || count != currentSnapshot?.changeCount)
+        let needsPreview = isPreviewVisible && count != suppressedPreviewChangeCount
+            && (forcePreview || count != currentSnapshot?.changeCount)
         guard needsRecording || needsPreview else { return }
 
         let types = pasteboard.types ?? []
@@ -238,12 +321,22 @@ final class ClipboardHistory {
 
     private func retainedEntries() -> [Entry] {
         let cutoff = Date.now.addingTimeInterval(-retention.interval)
-        var remaining = ClipboardHistoryStore.maxPayloadBytes
-        return Array(entries.lazy.filter { $0.copiedAt > cutoff && $0.contents != .empty }
-            .prefix(ClipboardHistoryStore.maxEntries).prefix { entry in
-                remaining -= entry.contents.byteCount
-                return remaining >= 0
-            })
+        var remainingBytes = ClipboardHistoryStore.maxPayloadBytes
+        var remainingCount = ClipboardHistoryStore.maxEntries
+        var keptIDs: Set<UUID> = []
+        for entry in entries where entry.isPinned && entry.contents != .empty {
+            guard remainingCount > 0, entry.contents.byteCount <= remainingBytes else { continue }
+            remainingBytes -= entry.contents.byteCount
+            remainingCount -= 1
+            keptIDs.insert(entry.id)
+        }
+        for entry in entries where !entry.isPinned && entry.copiedAt > cutoff && entry.contents != .empty {
+            guard remainingCount > 0, entry.contents.byteCount <= remainingBytes else { break }
+            remainingBytes -= entry.contents.byteCount
+            remainingCount -= 1
+            keptIDs.insert(entry.id)
+        }
+        return entries.filter { keptIDs.contains($0.id) }
     }
 
     private func expireEntries(rewrite: Bool = false) {
@@ -259,7 +352,7 @@ final class ClipboardHistory {
     private func scheduleExpiration() {
         expirationTimer?.invalidate()
         expirationTimer = nil
-        guard let oldest = entries.map(\.copiedAt).min() else { return }
+        guard let oldest = entries.lazy.filter({ !$0.isPinned }).map(\.copiedAt).min() else { return }
         let expiry = oldest.addingTimeInterval(retention.interval)
         let timer = Timer(fire: expiry, interval: 0, repeats: false) { [weak self] _ in
             MainActor.assumeIsolated { self?.expireEntries() }

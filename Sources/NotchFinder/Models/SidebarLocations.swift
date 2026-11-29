@@ -56,11 +56,17 @@ final class SidebarLocations {
     private var hidden: Set<String>
     private var enabledOptionalFavorites: Set<String>
     private var hiddenVolumeKinds: Set<String>
+    private var systemTagEntries: [FinderTags.SystemTagEntry] = []
+    private var discoveredTags: [FileTag] = []
+    private var customTags: [FileTag]
+    private var tagColorOverrides: [String: Int]
+    private var hiddenTags: Set<String>
+    private var enabledSystemHiddenTags: Set<String>
+    private var deletedSystemTags: Set<String>
     var showsRecents: Bool { didSet { defaults.set(showsRecents, forKey: "showsSidebarRecents") } }
     var showsTags: Bool { didSet { defaults.set(showsTags, forKey: "showsSidebarTags") } }
 
-    init(defaults: UserDefaults = .standard,
-         trashDirectory: URL? = FileManager.default.urls(for: .trashDirectory, in: .userDomainMask).first) {
+    init(defaults: UserDefaults = .standard, trashDirectory: URL? = FileTrash.current.directory) {
         self.defaults = defaults
         let manager = FileManager.default
         self.trashDirectory = trashDirectory?.standardizedFileURL
@@ -101,9 +107,19 @@ final class SidebarLocations {
         hidden = Set(defaults.stringArray(forKey: "hiddenSidebarLocations") ?? [])
         enabledOptionalFavorites = Set(defaults.stringArray(forKey: "enabledOptionalSidebarFavorites") ?? [])
         hiddenVolumeKinds = Set(defaults.stringArray(forKey: "hiddenSidebarVolumeKinds") ?? [])
+        customTags = defaults.data(forKey: "customFinderTags")
+            .flatMap { try? JSONDecoder().decode([FileTag].self, from: $0) } ?? []
+        tagColorOverrides = (defaults.dictionary(forKey: "finderTagColors") as? [String: Int]) ?? [:]
+        hiddenTags = Set(defaults.stringArray(forKey: "hiddenSidebarTags") ?? [])
+        enabledSystemHiddenTags = Set(defaults.stringArray(forKey: "enabledSidebarTags") ?? [])
+        deletedSystemTags = Set(defaults.stringArray(forKey: "deletedFinderTags") ?? [])
         showsRecents = defaults.object(forKey: "showsSidebarRecents") as? Bool ?? true
-        showsTags = defaults.bool(forKey: "showsSidebarTags")
+        showsTags = defaults.object(forKey: "showsSidebarTags") as? Bool ?? true
+        systemTagEntries = FinderTags.systemTags()
         refreshVolumes()
+        if defaults == .standard {
+            refreshDiscoveredTags()
+        }
     }
 
     var items: [BrowserLocation] { favoriteItems + locationItems + mounts.map(\.location) }
@@ -126,10 +142,154 @@ final class SidebarLocations {
         locationItems.filter(isVisible) + mounts.filter { isVisible($0.kind) }.map(\.location)
     }
 
-    var visibleTags: [String] {
-        guard showsTags else { return [] }
+    var allTags: [FileTag] {
         var seen: Set<String> = []
-        return NSWorkspace.shared.fileLabels.dropFirst().filter { !$0.isEmpty && seen.insert($0).inserted }
+        var merged: [FileTag] = []
+        for entry in systemTagEntries where !deletedSystemTags.contains(entry.tag.name) {
+            if seen.insert(entry.tag.name).inserted {
+                merged.append(resolvedTag(entry.tag))
+            }
+        }
+        for custom in customTags where seen.insert(custom.name).inserted {
+            merged.append(resolvedTag(custom))
+        }
+        for discovered in discoveredTags where !deletedSystemTags.contains(discovered.name) && seen.insert(discovered.name).inserted {
+            merged.append(resolvedTag(discovered))
+        }
+        return merged
+    }
+
+    var tagColorsByName: [String: FinderTagColor] {
+        Dictionary(allTags.map { ($0.name, $0.color) }, uniquingKeysWith: { first, _ in first })
+    }
+
+    var visibleTagItems: [FileTag] {
+        guard showsTags else { return [] }
+        return allTags.filter { isTagVisible($0.name) }
+    }
+
+    var visibleTags: [String] {
+        visibleTagItems.map(\.name)
+    }
+
+    func tag(named name: String) -> FileTag {
+        if let known = allTags.first(where: { $0.name == name }) { return known }
+        if let raw = tagColorOverrides[name], let color = FinderTagColor(rawValue: raw) {
+            return FileTag(name: name, color: color)
+        }
+        return FileTag(name: name, color: .inferred(from: name))
+    }
+
+    func isTagVisible(_ name: String) -> Bool {
+        if hiddenTags.contains(name) { return false }
+        if let systemEntry = systemTagEntries.first(where: { $0.tag.name == name }), !systemEntry.visibleInSidebar {
+            return enabledSystemHiddenTags.contains(name)
+        }
+        return true
+    }
+
+    func setTagVisible(_ visible: Bool, for name: String) {
+        if visible {
+            hiddenTags.remove(name)
+            enabledSystemHiddenTags.insert(name)
+        } else {
+            hiddenTags.insert(name)
+            enabledSystemHiddenTags.remove(name)
+        }
+        defaults.set(hiddenTags.sorted(), forKey: "hiddenSidebarTags")
+        defaults.set(enabledSystemHiddenTags.sorted(), forKey: "enabledSidebarTags")
+    }
+
+    @discardableResult
+    func upsertTag(named rawName: String, color: FinderTagColor) throws -> FileTag {
+        let name = try FinderTags.checkedTagName(rawName)
+        deletedSystemTags.remove(name)
+        hiddenTags.remove(name)
+        enabledSystemHiddenTags.insert(name)
+        tagColorOverrides[name] = color.rawValue
+        if let index = customTags.firstIndex(where: { $0.name == name }) {
+            customTags[index].color = color
+        } else if !systemTagEntries.contains(where: { $0.tag.name == name }) {
+            customTags.append(FileTag(name: name, color: color))
+        }
+        persistTagSettings()
+        return FileTag(name: name, color: color)
+    }
+
+    func setTagColor(_ color: FinderTagColor, for name: String) {
+        tagColorOverrides[name] = color.rawValue
+        if let index = customTags.firstIndex(where: { $0.name == name }) {
+            customTags[index].color = color
+        }
+        persistTagSettings()
+    }
+
+    @discardableResult
+    func renameTag(_ oldName: String, to rawNewName: String) throws -> FileTag {
+        let newName = try FinderTags.checkedTagName(rawNewName)
+        let currentColor = tag(named: oldName).color
+        guard newName != oldName else { return FileTag(name: oldName, color: currentColor) }
+
+        if systemTagEntries.contains(where: { $0.tag.name == oldName }) {
+            deletedSystemTags.insert(oldName)
+        }
+        deletedSystemTags.remove(newName)
+        customTags.removeAll { $0.name == oldName || $0.name == newName }
+        if !systemTagEntries.contains(where: { $0.tag.name == newName }) {
+            customTags.append(FileTag(name: newName, color: currentColor))
+        }
+        tagColorOverrides.removeValue(forKey: oldName)
+        tagColorOverrides[newName] = currentColor.rawValue
+        let wasVisible = isTagVisible(oldName)
+        hiddenTags.remove(oldName)
+        enabledSystemHiddenTags.remove(oldName)
+        if wasVisible {
+            hiddenTags.remove(newName)
+            enabledSystemHiddenTags.insert(newName)
+        } else {
+            hiddenTags.insert(newName)
+        }
+        discoveredTags.removeAll { $0.name == oldName }
+        persistTagSettings()
+        return FileTag(name: newName, color: currentColor)
+    }
+
+    func deleteTag(_ name: String) {
+        if systemTagEntries.contains(where: { $0.tag.name == name }) {
+            deletedSystemTags.insert(name)
+        }
+        customTags.removeAll { $0.name == name }
+        discoveredTags.removeAll { $0.name == name }
+        hiddenTags.remove(name)
+        enabledSystemHiddenTags.remove(name)
+        tagColorOverrides.removeValue(forKey: name)
+        persistTagSettings()
+    }
+
+    func refreshDiscoveredTags() {
+        Task.detached(priority: .utility) { [weak self] in
+            let found = FinderTags.discoverSpotlightTags()
+            await MainActor.run {
+                self?.discoveredTags = found
+            }
+        }
+    }
+
+    private func resolvedTag(_ base: FileTag) -> FileTag {
+        if let raw = tagColorOverrides[base.name], let color = FinderTagColor(rawValue: raw) {
+            return FileTag(name: base.name, color: color)
+        }
+        return base
+    }
+
+    private func persistTagSettings() {
+        if let data = try? JSONEncoder().encode(customTags) {
+            defaults.set(data, forKey: "customFinderTags")
+        }
+        defaults.set(tagColorOverrides, forKey: "finderTagColors")
+        defaults.set(hiddenTags.sorted(), forKey: "hiddenSidebarTags")
+        defaults.set(enabledSystemHiddenTags.sorted(), forKey: "enabledSidebarTags")
+        defaults.set(deletedSystemTags.sorted(), forKey: "deletedFinderTags")
     }
 
     func refreshVolumes() {
@@ -212,7 +372,7 @@ final class SidebarLocations {
         var addedFavorites: [URL] = []
 
         for source in urls where source.isFileURL {
-            let url = source.standardizedFileURL
+            let url = FileBrowser.canonicalFolderURL(source)
             let path = url.path
             let existsInSidebar = known.contains(path)
             guard (existsInSidebar || canFavorite(url)),

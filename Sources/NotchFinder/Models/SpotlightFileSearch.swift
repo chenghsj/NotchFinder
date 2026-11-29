@@ -71,9 +71,11 @@ enum SpotlightFileSearch {
     }
 
     private static func readResults(of query: MDQuery, in scope: Scope, includeHidden: Bool) throws -> [FileEntry] {
+        let userTagsKey = "kMDItemUserTags" as CFString
         let keys: [CFString] = [
-            kMDItemPath, kMDItemDisplayName, kMDItemKind, kMDItemContentType, kMDItemFSSize,
-            kMDItemFSContentChangeDate, kMDItemDateAdded, kMDItemLastUsedDate, kMDItemFSInvisible
+            kMDItemPath, kMDItemDisplayName, kMDItemKind, kMDItemContentType, kMDItemContentTypeTree,
+            kMDItemFSSize, kMDItemFSContentChangeDate, kMDItemDateAdded, kMDItemLastUsedDate, kMDItemFSInvisible,
+            userTagsKey
         ]
         let manager = FileManager.default
         let dataVolumePrefix = "/System/Volumes/Data"
@@ -108,13 +110,21 @@ enum SpotlightFileSearch {
             let isLink = values[kMDItemContentType as String] as? String == UTType.symbolicLink.identifier
             let isFolder: Bool
             if case .tag = scope {
-                let target = isLink ? url.resolvingSymlinksInPath() : url
-                let properties = try? target.resourceValues(forKeys: [.isDirectoryKey, .isPackageKey])
-                isFolder = properties?.isDirectory == true && properties?.isPackage == false
-                if isFolder { url = URL(fileURLWithPath: filePath, isDirectory: true).standardizedFileURL }
+                let typeTree = values[kMDItemContentTypeTree as String] as? [String]
+                if !isLink, let typeTree, !typeTree.contains("public.directory") {
+                    isFolder = false
+                } else {
+                    let target = isLink ? url.resolvingSymlinksInPath() : url
+                    let properties = try? target.resourceValues(forKeys: [.isDirectoryKey, .isPackageKey])
+                    isFolder = properties?.isDirectory == true && properties?.isPackage == false
+                    if isFolder { url = URL(fileURLWithPath: filePath, isDirectory: true).standardizedFileURL }
+                }
             } else {
                 isFolder = false
             }
+
+            let spotlightTagNames = values[userTagsKey as String] as? [String] ?? []
+            let fileTags = spotlightTagNames.isEmpty ? [] : FinderTags.readFileTags(at: url, knownNames: spotlightTagNames)
 
             return FileEntry(
                 url: url,
@@ -126,7 +136,8 @@ enum SpotlightFileSearch {
                 fileSize: isFolder ? -1 : (values[kMDItemFSSize as String] as? NSNumber)?.int64Value ?? -1,
                 modified: values[kMDItemFSContentChangeDate as String] as? Date ?? .distantPast,
                 added: values[kMDItemDateAdded as String] as? Date ?? .distantPast,
-                lastUsed: lastUsed ?? .distantPast
+                lastUsed: lastUsed ?? .distantPast,
+                tags: fileTags
             )
         }
         guard case .tag = scope else { return files }
@@ -138,12 +149,14 @@ enum SpotlightFileSearch {
 
     // The query, observer tokens, and result snapshots are confined to this serial queue.
     private final class LiveQuery: @unchecked Sendable {
+        private static let updateCoalesceDelay: DispatchTimeInterval = .milliseconds(120)
         private let queue = DispatchQueue(label: "local.notchfinder.spotlight-search", qos: .userInitiated)
         private let scope: Scope
         private let includeHidden: Bool
         private let continuation: AsyncThrowingStream<[FileEntry], Error>.Continuation
         private var query: MDQuery?
         private var observers: [NSObjectProtocol] = []
+        private var pendingUpdate: DispatchWorkItem?
 
         init(scope: Scope, includeHidden: Bool, continuation: AsyncThrowingStream<[FileEntry], Error>.Continuation) {
             self.scope = scope
@@ -157,12 +170,17 @@ enum SpotlightFileSearch {
                     let query = try SpotlightFileSearch.makeQuery(in: scope)
                     self.query = query
                     MDQuerySetDispatchQueue(query, self.queue)
-                    let names = [kMDQueryDidFinishNotification as String, kMDQueryDidUpdateNotification as String]
-                    self.observers = names.map { [self] name in
-                        NotificationCenter.default.addObserver(forName: .init(name), object: query, queue: nil) {
-                            [weak self] _ in self?.publishResults()
-                        }
+                    let finishObserver = NotificationCenter.default.addObserver(
+                        forName: .init(kMDQueryDidFinishNotification as String), object: query, queue: nil
+                    ) { [weak self] _ in
+                        self?.publishImmediately()
                     }
+                    let updateObserver = NotificationCenter.default.addObserver(
+                        forName: .init(kMDQueryDidUpdateNotification as String), object: query, queue: nil
+                    ) { [weak self] _ in
+                        self?.scheduleCoalescedPublish()
+                    }
+                    self.observers = [finishObserver, updateObserver]
                     guard MDQueryExecute(query, CFOptionFlags(kMDQueryWantsUpdates.rawValue)) else {
                         throw CocoaError(.fileReadUnknown)
                     }
@@ -174,11 +192,30 @@ enum SpotlightFileSearch {
 
         func stop() {
             queue.async {
+                self.pendingUpdate?.cancel()
+                self.pendingUpdate = nil
                 for observer in self.observers { NotificationCenter.default.removeObserver(observer) }
                 self.observers.removeAll()
                 if let query = self.query { MDQueryStop(query) }
                 self.query = nil
             }
+        }
+
+        private func publishImmediately() {
+            pendingUpdate?.cancel()
+            pendingUpdate = nil
+            publishResults()
+        }
+
+        private func scheduleCoalescedPublish() {
+            guard pendingUpdate == nil else { return }
+            let work = DispatchWorkItem { [weak self] in
+                guard let self else { return }
+                self.pendingUpdate = nil
+                self.publishResults()
+            }
+            pendingUpdate = work
+            queue.asyncAfter(deadline: .now() + Self.updateCoalesceDelay, execute: work)
         }
 
         private func publishResults() {

@@ -13,13 +13,14 @@ struct AboutSettingsView: View {
     }
 
     var body: some View {
+        let repository = GitHubRelease.repositoryURL
         Form {
             Section {
                 VStack(spacing: 6) {
                     Image(nsImage: Self.appIcon)
                         .resizable()
                         .scaledToFit()
-                        .frame(width: 110, height: 110)
+                        .frame(width: 120, height: 120)
                         .accessibilityHidden(true)
                     Text(verbatim: appName)
                         .font(.title.weight(.semibold))
@@ -29,15 +30,25 @@ struct AboutSettingsView: View {
                             .foregroundStyle(.secondary)
                             .textSelection(.enabled)
                     }
-                    Link("GitHub", destination: GitHubRelease.repositoryURL)
-                        .font(.callout)
+                    if let copyright = bundle.object(forInfoDictionaryKey: "NSHumanReadableCopyright") as? String {
+                        Text(verbatim: copyright)
+                            .font(.caption)
+                            .foregroundStyle(.secondary)
+                    }
                 }
                 .frame(maxWidth: .infinity)
-                .padding(.vertical, 18)
+                .padding(.vertical, 10)
             }
 
-            if let minimum = bundle.object(forInfoDictionaryKey: "LSMinimumSystemVersion") as? String {
-                Section {
+            Section {
+                resourceLink(L10n.text("專案首頁"), symbol: "globe", detail: "chenghsj/NotchFinder",
+                             destination: repository)
+                resourceLink(L10n.text("回報問題"), symbol: "lifepreserver", detail: "GitHub Issues",
+                             destination: repository.appending(component: "issues"))
+                resourceLink(L10n.text("開源授權"), symbol: "doc.text", detail: "MIT License",
+                             destination: repository.appending(path: "blob/HEAD/LICENSE"))
+
+                if let minimum = bundle.object(forInfoDictionaryKey: "LSMinimumSystemVersion") as? String {
                     LabeledContent {
                         Text(L10n.text("macOS %@ 或更新版本", minimum))
                     } label: {
@@ -47,5 +58,21 @@ struct AboutSettingsView: View {
             }
         }
         .formStyle(.grouped)
+    }
+
+    private func resourceLink(_ title: String, symbol: String, detail: String, destination: URL) -> some View {
+        Link(destination: destination) {
+            HStack {
+                Label(title, systemImage: symbol)
+                    .foregroundStyle(.primary)
+                Spacer(minLength: 12)
+                Text(verbatim: detail)
+                    .foregroundStyle(.tint)
+                    .multilineTextAlignment(.trailing)
+            }
+            .contentShape(.rect)
+        }
+        .buttonStyle(.plain)
+        .help(destination.absoluteString)
     }
 }

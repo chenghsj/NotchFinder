@@ -267,7 +267,7 @@ final class FolderPreviewPanel: NSPanel, NSWindowDelegate {
 
         let icon = CALayer()
         icon.bounds = CGRect(origin: .zero, size: source.size)
-        icon.contents = NSWorkspace.shared.icon(forFile: folderURL.path).cgImage(
+        icon.contents = FileIconCache.synchronousIcon(for: folderURL).cgImage(
             forProposedRect: nil, context: nil, hints: nil
         )
         icon.contentsGravity = .resizeAspect

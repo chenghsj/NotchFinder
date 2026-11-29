@@ -3,18 +3,27 @@ import SwiftUI
 
 @MainActor
 enum FileClickTracking {
-    static let checkInterval: TimeInterval = 0.05
+    static let checkInterval: TimeInterval = 0.008
     static var isButtonDown: Bool { NSEvent.pressedMouseButtons & 1 != 0 }
 
+    @discardableResult
     static func forwardToAppKit(_ mouseEvent: NSEvent,
                                isPressed: @escaping @MainActor () -> Bool = { isButtonDown },
-                               postRelease: @escaping @MainActor (NSEvent) -> Void = { NSApp.postEvent($0, atStart: false) },
-                               send: () -> Void) {
+                               postRelease: @escaping @MainActor (NSEvent) -> Void = { NSApp.postEvent($0, atStart: true) },
+                               send: () -> Void) -> Bool {
         let windowNumber = mouseEvent.windowNumber
         let location = mouseEvent.locationInWindow
         let modifiers = mouseEvent.modifierFlags
         let eventNumber = mouseEvent.eventNumber
         let clickCount = mouseEvent.clickCount
+        var enteredTrackingLoop = false
+        let trackingMode = CFRunLoopMode(RunLoop.Mode.eventTracking.rawValue as CFString)
+        let observer = CFRunLoopObserverCreateWithHandler(nil, CFRunLoopActivity.entry.rawValue, true, 0) { _, _ in
+            MainActor.assumeIsolated { enteredTrackingLoop = true }
+        }
+        if let observer {
+            CFRunLoopAddObserver(CFRunLoopGetMain(), observer, trackingMode)
+        }
         let timer = Timer(timeInterval: checkInterval, repeats: true) { timer in
             let postedRelease = MainActor.assumeIsolated {
                 // A delayed table mouseDown can reach AppKit after the real mouseUp was consumed.
@@ -29,15 +38,26 @@ enum FileClickTracking {
             if postedRelease { timer.invalidate() }
         }
         RunLoop.main.add(timer, forMode: .eventTracking)
-        defer { timer.invalidate() }
+        defer {
+            timer.invalidate()
+            if let observer {
+                CFRunLoopRemoveObserver(CFRunLoopGetMain(), observer, trackingMode)
+            }
+        }
         send()
+        return enteredTrackingLoop
     }
 }
 
 struct FileDragSource: NSViewRepresentable {
+    enum Scope {
+        case browser
+        case column(URL?)
+    }
+
     let entry: FileEntry
-    let entries: [FileEntry]
     let browser: FileBrowser
+    var scope: Scope = .browser
     var allowsMovingSelection = false
     let didEnd: () -> Void
     var selectOnPress: (() -> Void)? = nil
@@ -45,11 +65,19 @@ struct FileDragSource: NSViewRepresentable {
     func makeNSView(context: Context) -> FileDragTarget { FileDragTarget() }
 
     func updateNSView(_ view: FileDragTarget, context: Context) {
+        let entry = entry
+        let scope = scope
         view.entry = entry
-        view.files = {
+        view.files = { [weak browser] in
+            guard let browser else { return [entry.url] }
             let selection = browser.selection
             guard selection.count > 1, selection.contains(entry.id) else { return [entry.url] }
-            return entries.filter { selection.contains($0.id) }.map(\.url)
+            switch scope {
+            case .browser:
+                return browser.entries(matching: selection).map(\.url)
+            case .column(let column):
+                return browser.listing.entries(in: column).filter { selection.contains($0.id) }.map(\.url)
+            }
         }
         view.allowsMovingSelection = allowsMovingSelection
         view.didEnd = didEnd
@@ -76,7 +104,7 @@ final class FileDragTarget: NSView, NSDraggingSource {
         let iconFrame = NSRect(x: pointer.x - 16, y: pointer.y - 16, width: 32, height: 32)
         let items = urls.map { url in
             let item = NSDraggingItem(pasteboardWriter: url as NSURL)
-            let icon = NSWorkspace.shared.icon(forFile: url.path)
+            let icon = url == entry.url ? FileIconCache.synchronousIcon(for: entry) : FileIconCache.synchronousIcon(for: url)
             if url == entry.url {
                 addPreview(to: item, icon: icon, frame: iconFrame, name: entry.name)
             } else {
@@ -130,13 +158,29 @@ final class FileDragTarget: NSView, NSDraggingSource {
     }
 }
 
+extension NSTableView {
+    func selectableRowView(at tablePoint: NSPoint) -> NSTableRowView? {
+        let index = row(at: tablePoint)
+        guard index >= 0 else { return nil }
+        if let outline = self as? NSOutlineView, let item = outline.item(atRow: index) {
+            if outline.delegate?.outlineView?(outline, isGroupItem: item) == true
+                || outline.delegate?.outlineView?(outline, shouldSelectItem: item) == false {
+                return nil
+            }
+        }
+        guard let rowView = rowView(atRow: index, makeIfNecessary: false),
+              !rowView.isGroupRowStyle,
+              rowView.convert(rowView.bounds, to: self).contains(tablePoint) else {
+            return nil
+        }
+        return rowView
+    }
+}
+
 extension NSWindow {
     func fileDragSource(at point: NSPoint, in table: NSTableView?) -> FileDragTarget? {
         if let table {
-            let localPoint = table.convert(point, from: nil)
-            let row = table.row(at: localPoint)
-            guard row >= 0, table.column(at: localPoint) >= 0,
-                  let rowView = table.rowView(atRow: row, makeIfNecessary: false) else { return nil }
+            guard let rowView = table.selectableRowView(at: table.convert(point, from: nil)) else { return nil }
             return fileDragSource(in: rowView)
         }
         return interactionTarget(FileDragTarget.self, at: point)

@@ -66,7 +66,7 @@ struct KeyShortcut: Codable, Equatable {
 
 enum PanelCommand: String, CaseIterable {
     case togglePanel, openClipboard, settings, close, pin, back, forward, parent, goToFolder, filter, reload, toggleHidden
-    case open, preview, selectAll, copy, paste, copyPath, reveal, rename, newFolder, trash
+    case open, preview, getInfo, selectAll, copy, paste, duplicate, copyPath, reveal, rename, newFolder, newTag, trash, deleteImmediately
     case newTab, closeTab, nextTab, previousTab
     case undo, redo
 
@@ -97,14 +97,18 @@ enum PanelCommand: String, CaseIterable {
         case .toggleHidden: L10n.text("切換隱藏項目")
         case .open: L10n.text("開啟項目")
         case .preview: L10n.text("快速查看")
+        case .getInfo: L10n.text("取得資訊")
         case .selectAll: L10n.text("全選")
         case .copy: L10n.text("複製項目")
         case .paste: L10n.text("貼上項目")
+        case .duplicate: L10n.text("製作副本")
         case .copyPath: L10n.text("複製路徑")
         case .reveal: L10n.text("在 Finder 中顯示")
         case .rename: L10n.text("重新命名")
         case .newFolder: L10n.text("新增資料夾")
+        case .newTag: L10n.text("新增標籤")
         case .trash: L10n.text("移到垃圾桶")
+        case .deleteImmediately: L10n.text("立即刪除")
         case .newTab: L10n.text("新增分頁")
         case .closeTab: L10n.text("關閉目前分頁")
         case .nextTab: L10n.text("下一個分頁")
@@ -130,14 +134,18 @@ enum PanelCommand: String, CaseIterable {
         case .toggleHidden: KeyShortcut(kVK_ANSI_Period, ".", [.command, .shift])
         case .open: KeyShortcut(kVK_DownArrow, "\u{f701}", .command)
         case .preview: KeyShortcut(kVK_Space, " ")
+        case .getInfo: KeyShortcut(kVK_ANSI_I, "i", .command)
         case .selectAll: KeyShortcut(kVK_ANSI_A, "a", .command)
         case .copy: KeyShortcut(kVK_ANSI_C, "c", .command)
         case .paste: KeyShortcut(kVK_ANSI_V, "v", .command)
+        case .duplicate: KeyShortcut(kVK_ANSI_D, "d", .command)
         case .copyPath: KeyShortcut(kVK_ANSI_C, "c", [.command, .option])
         case .reveal: KeyShortcut(kVK_ANSI_R, "r", [.command, .option])
         case .rename: KeyShortcut(kVK_Return, "\r")
         case .newFolder: KeyShortcut(kVK_ANSI_N, "n", [.command, .shift])
+        case .newTag: KeyShortcut(kVK_ANSI_T, "t", [.command, .control])
         case .trash: KeyShortcut(kVK_Delete, "\u{7f}", .command)
+        case .deleteImmediately: KeyShortcut(kVK_Delete, "\u{7f}", [.command, .option])
         case .newTab: KeyShortcut(kVK_ANSI_T, "t", .command)
         case .closeTab: KeyShortcut(kVK_ANSI_W, "w", .command)
         case .nextTab: KeyShortcut(kVK_Tab, "\t", .control)
