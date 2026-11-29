@@ -88,7 +88,8 @@ enum LocalFileOperations {
         }
     }
 
-    private static func copyItem(_ source: URL, into folder: URL, duplicate: Bool = false) throws -> FileReversal {
+    private static func copyItem(_ source: URL, into folder: URL, duplicate: Bool = false,
+                                 trashLocation: FileTrash = .current) throws -> FileReversal {
         let manager = FileManager.default
         let name = source.lastPathComponent
         let destination = folder.appendingPathComponent(name, isDirectory: source.hasDirectoryPath)
@@ -102,7 +103,7 @@ enum LocalFileOperations {
         let draft = staging.appendingPathComponent("item", isDirectory: source.hasDirectoryPath)
         let copy = Result {
             try manager.copyItem(at: source, to: draft)
-            return try publishCopy(draft, to: destination, duplicate: duplicate)
+            return try publishCopy(draft, to: destination, duplicate: duplicate, trashLocation: trashLocation)
         }
         do {
             try removeCopyStaging(staging)
@@ -118,7 +119,8 @@ enum LocalFileOperations {
         return try copy.get()
     }
 
-    static func publishCopy(_ draft: URL, to destination: URL, duplicate: Bool = false) throws -> FileReversal {
+    static func publishCopy(_ draft: URL, to destination: URL, duplicate: Bool = false,
+                            trashLocation: FileTrash = .current) throws -> FileReversal {
         // Keep the descriptor across the rename so the lock is restored on the copied inode.
         let descriptor = open(draft.path, O_EVTONLY | O_SYMLINK | O_CLOEXEC)
         guard descriptor >= 0 else { throw posixError() }
@@ -137,7 +139,7 @@ enum LocalFileOperations {
                 : destination
             do {
                 try moveWithoutReplacing(draft, to: target)
-                let reversal = FileReversal.removeNewItem(target)
+                let reversal = FileReversal.removeNewItem(target, location: trashLocation)
                 if unlocked != info.st_flags, fchflags(descriptor, info.st_flags) != 0 {
                     throw Failure(posixError().localizedDescription, reversals: [reversal])
                 }
@@ -197,13 +199,13 @@ enum LocalFileOperations {
         }
     }
 
-    static func duplicate(_ items: [URL]) throws -> [FileReversal] {
+    static func duplicate(_ items: [URL], trashLocation: FileTrash = .current) throws -> [FileReversal] {
         try perform(topLevelSources(items), verb: L10n.text("製作副本")) { source in
             guard source.path != "/" else {
                 throw Failure(L10n.text("無法複製此項目"))
             }
             let folder = source.deletingLastPathComponent().resolvingSymlinksInPath().standardizedFileURL
-            return try copyItem(source, into: folder, duplicate: true)
+            return try copyItem(source, into: folder, duplicate: true, trashLocation: trashLocation)
         }
     }
 

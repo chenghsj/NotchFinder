@@ -25,13 +25,12 @@ enum SpotlightFileSearch {
         return predicate
     }()
 
-    static func read(in scope: Scope, includeHidden: Bool) throws -> [FileEntry] {
-        let query = try makeQuery(in: scope)
-        guard MDQueryExecute(query, CFOptionFlags(kMDQuerySynchronous.rawValue)) else {
-            throw CocoaError(.fileReadUnknown)
-        }
-        defer { MDQueryStop(query) }
-        return try readResults(of: query, in: scope, includeHidden: includeHidden)
+    static func read(
+        in scope: Scope,
+        includeHidden: Bool,
+        timeout: DispatchTimeInterval = .seconds(5)
+    ) async throws -> [FileEntry] {
+        try await OneShotQuery(scope: scope, includeHidden: includeHidden, timeout: timeout).run()
     }
 
     static func updates(in scope: Scope, includeHidden: Bool) -> AsyncThrowingStream<[FileEntry], Error> {
@@ -144,6 +143,105 @@ enum SpotlightFileSearch {
         return files.sorted { first, second in
             if first.isFolder != second.isFolder { return first.isFolder }
             return first.name.localizedStandardCompare(second.name) == .orderedAscending
+        }
+    }
+
+    // The query, observer token, timeout, and continuation are confined to this serial queue.
+    private final class OneShotQuery: @unchecked Sendable {
+        private let queue = DispatchQueue(label: "local.notchfinder.spotlight-read", qos: .userInitiated)
+        private let scope: Scope
+        private let includeHidden: Bool
+        private let timeout: DispatchTimeInterval
+        private var query: MDQuery?
+        private var observer: NSObjectProtocol?
+        private var timeoutWork: DispatchWorkItem?
+        private var continuation: CheckedContinuation<[FileEntry], Error>?
+        private var finished = false
+        private var outcome: Result<[FileEntry], Error>?
+
+        init(scope: Scope, includeHidden: Bool, timeout: DispatchTimeInterval) {
+            self.scope = scope
+            self.includeHidden = includeHidden
+            self.timeout = timeout
+        }
+
+        func run() async throws -> [FileEntry] {
+            guard !Task.isCancelled else { throw CancellationError() }
+            return try await withTaskCancellationHandler {
+                try await withCheckedThrowingContinuation { continuation in
+                    queue.async { [self] in
+                        if let outcome {
+                            continuation.resume(with: outcome)
+                            return
+                        }
+                        if finished {
+                            continuation.resume(throwing: CancellationError())
+                            return
+                        }
+                        self.continuation = continuation
+                        startOnQueue()
+                    }
+                }
+            } onCancel: {
+                cancel()
+            }
+        }
+
+        func cancel() {
+            queue.async { [self] in
+                finishOnQueue(with: .failure(CancellationError()))
+            }
+        }
+
+        private func startOnQueue() {
+            do {
+                let query = try SpotlightFileSearch.makeQuery(in: scope)
+                self.query = query
+                MDQuerySetDispatchQueue(query, queue)
+                observer = NotificationCenter.default.addObserver(
+                    forName: .init(kMDQueryDidFinishNotification as String), object: query, queue: nil
+                ) { [weak self] _ in
+                    guard let self else { return }
+                    self.queue.async {
+                        self.completeFromQuery()
+                    }
+                }
+                let timeoutWork = DispatchWorkItem { [weak self] in
+                    self?.finishOnQueue(with: .success([]))
+                }
+                self.timeoutWork = timeoutWork
+                queue.asyncAfter(deadline: .now() + timeout, execute: timeoutWork)
+                guard MDQueryExecute(query, 0) else {
+                    throw CocoaError(.fileReadUnknown)
+                }
+            } catch {
+                finishOnQueue(with: .failure(error))
+            }
+        }
+
+        private func completeFromQuery() {
+            guard !finished, let query else { return }
+            do {
+                let entries = try SpotlightFileSearch.readResults(of: query, in: scope, includeHidden: includeHidden)
+                finishOnQueue(with: .success(entries))
+            } catch {
+                finishOnQueue(with: .failure(error))
+            }
+        }
+
+        private func finishOnQueue(with result: Result<[FileEntry], Error>) {
+            guard !finished else { return }
+            finished = true
+            outcome = result
+            timeoutWork?.cancel()
+            timeoutWork = nil
+            if let observer { NotificationCenter.default.removeObserver(observer) }
+            observer = nil
+            if let query { MDQueryStop(query) }
+            query = nil
+            let pending = continuation
+            continuation = nil
+            pending?.resume(with: result)
         }
     }
 

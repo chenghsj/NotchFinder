@@ -130,11 +130,14 @@ extension FileBrowser {
     ) {
         guard !isUpdatingFiles else { return }
         let fallbackColors = sidebar.tagColorsByName
-        updateFiles {
-            let spotlightURLs = (try? SpotlightFileSearch.read(in: .tag(tagName), includeHidden: true).map(\.url)) ?? []
+        let source = contentSource
+        runFileOperation { [fileHistory] in
+            let spotlightURLs = (try? await source.read(.tag(tagName), true).map(\.url)) ?? []
             var seen: Set<String> = []
             let targets = (localCandidates + spotlightURLs).filter { seen.insert($0.standardizedFileURL.path).inserted }
-            return try operation(targets, fallbackColors)
+            return .files(await fileHistory.perform {
+                try operation(targets, fallbackColors)
+            })
         }
     }
 

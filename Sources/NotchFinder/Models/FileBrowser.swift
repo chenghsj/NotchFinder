@@ -135,7 +135,7 @@ final class FileBrowser {
 
     private var backHistory: [Destination] = []
     private var forwardHistory: [Destination] = []
-    @ObservationIgnored private let contentSource: BrowserContentRefresh.Source
+    @ObservationIgnored let contentSource: BrowserContentRefresh.Source
     @ObservationIgnored private lazy var contentRefresh = BrowserContentRefresh(
         destination: destination, includeHidden: showsHidden, source: contentSource,
         fileOperationInProgress: { [fileHistory] in fileHistory.isRunning }
@@ -753,17 +753,20 @@ final class FileBrowser {
     }
 
     nonisolated static func readContents(at destination: Destination, includeHidden: Bool) async throws -> [FileEntry] {
-        let reader = Task.detached(priority: .userInitiated) {
-            switch destination {
-            case .folder(let folder): try read(folder, includeHidden: includeHidden)
-            case .recentItems: try SpotlightFileSearch.read(in: .recents, includeHidden: includeHidden)
-            case .tag(let name): try SpotlightFileSearch.read(in: .tag(name), includeHidden: includeHidden)
+        switch destination {
+        case .folder(let folder):
+            let reader = Task.detached(priority: .userInitiated) {
+                try read(folder, includeHidden: includeHidden)
             }
-        }
-        return try await withTaskCancellationHandler {
-            try await reader.value
-        } onCancel: {
-            reader.cancel()
+            return try await withTaskCancellationHandler {
+                try await reader.value
+            } onCancel: {
+                reader.cancel()
+            }
+        case .recentItems:
+            return try await SpotlightFileSearch.read(in: .recents, includeHidden: includeHidden)
+        case .tag(let name):
+            return try await SpotlightFileSearch.read(in: .tag(name), includeHidden: includeHidden)
         }
     }
 

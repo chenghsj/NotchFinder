@@ -267,9 +267,9 @@ final class SidebarLocations {
     }
 
     func refreshDiscoveredTags() {
-        Task.detached(priority: .utility) { [weak self] in
+        DispatchQueue.global(qos: .utility).async { [weak self] in
             let found = FinderTags.discoverSpotlightTags()
-            await MainActor.run {
+            Task { @MainActor [weak self] in
                 self?.discoveredTags = found
             }
         }

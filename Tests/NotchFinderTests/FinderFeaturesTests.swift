@@ -21,7 +21,7 @@ struct FinderFeaturesTests {
 
         let history = FileOperationHistory()
         // 1. Duplicate + Undo/Redo
-        #expect(await history.perform { try LocalFileOperations.duplicate([original]) } == nil)
+        #expect(await history.perform { try LocalFileOperations.duplicate([original], trashLocation: isolatedTrash) } == nil)
         let duplicateURL = workspace.appending(path: "Notes 2.txt")
         #expect(try Data(contentsOf: duplicateURL) == Data("hello".utf8))
         #expect(await history.replay(.undo) == nil)

@@ -517,7 +517,16 @@ struct NotchPanelHistoryTests {
 
     // 4. Tag rename updates history and tag deletion removes dead entries + compacts duplicates.
     _ = try sidebar.upsertTag(named: "OldTag", color: .blue)
-    let tagBrowser = FileBrowser(initialDirectory: home, sidebar: sidebar, settings: settings)
+    let noSpotlightSource = BrowserContentRefresh.Source(
+        read: { destination, includeHidden in
+            if case .folder(let folder) = destination {
+                return try await FileBrowser.readContents(of: folder, includeHidden: includeHidden)
+            }
+            return []
+        },
+        searchUpdates: { _, _ in AsyncThrowingStream { $0.finish() } }
+    )
+    let tagBrowser = FileBrowser(initialDirectory: home, sidebar: sidebar, settings: settings, contentSource: noSpotlightSource)
     tagBrowser.showTag("OldTag")
     tagBrowser.navigate(to: desktop)
     tagBrowser.beginEditing(.renameTag("OldTag"))
@@ -526,7 +535,7 @@ struct NotchPanelHistoryTests {
     tagBrowser.goBack()
     #expect(tagBrowser.destination == .tag("NewTag"))
 
-    let deletedTagBrowser = FileBrowser(initialDirectory: home, sidebar: sidebar, settings: settings)
+    let deletedTagBrowser = FileBrowser(initialDirectory: home, sidebar: sidebar, settings: settings, contentSource: noSpotlightSource)
     deletedTagBrowser.showTag("NewTag")
     deletedTagBrowser.navigate(to: desktop)
     deletedTagBrowser.showTag("NewTag")
