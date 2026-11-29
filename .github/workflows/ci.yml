@@ -9,6 +9,10 @@ on:
 permissions:
   contents: read
 
+concurrency:
+  group: ci-${{ github.ref }}
+  cancel-in-progress: true
+
 jobs:
   macos:
     name: Test and build on macOS
@@ -21,7 +25,8 @@ jobs:
           persist-credentials: false
 
       - name: Run Swift tests
-        run: swift test
+        timeout-minutes: 10
+        run: /usr/bin/script -q /dev/null swift test
 
       - name: Build app bundle
         env:

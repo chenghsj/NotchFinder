@@ -4,9 +4,20 @@ import CoreImage
 import ImageIO
 import QuickLookThumbnailing
 import SwiftUI
+import os
 
 private struct SendableThumbnailRequest: @unchecked Sendable {
     let value: QLThumbnailGenerator.Request
+}
+
+private struct SendableThumbnailRepresentation: @unchecked Sendable {
+    let value: QLThumbnailRepresentation
+}
+
+private struct ThumbnailWaitState: @unchecked Sendable {
+    var finished = false
+    var result: SendableThumbnailRepresentation?
+    var continuation: CheckedContinuation<SendableThumbnailRepresentation?, Never>?
 }
 
 @MainActor
@@ -40,8 +51,9 @@ enum FileIconCache {
         return cache
     }()
 
-    private static let ciContext = CIContext(options: [.useSoftwareRenderer: false])
+    private static let ciContext = CIContext()
     private static let mediaThumbnailSide: CGFloat = 128
+    private static let quickLookTimeout: Duration = .seconds(2)
 
     private static func imageCost(_ image: NSImage) -> Int {
         let maxRepBytes = image.representations.map { max(0, $0.pixelsWide) * max(0, $0.pixelsHigh) * 4 }.max() ?? 0
@@ -143,6 +155,62 @@ enum FileIconCache {
         return icon
     }
 
+    private nonisolated static func startQuickLookRequest(
+        _ request: SendableThumbnailRequest,
+        completion: @escaping @Sendable (SendableThumbnailRepresentation?) -> Void
+    ) {
+        QLThumbnailGenerator.shared.generateBestRepresentation(for: request.value) { representation, _ in
+            completion(representation.map(SendableThumbnailRepresentation.init))
+        }
+    }
+
+    private static func generateQuickLookRepresentation(
+        for request: QLThumbnailGenerator.Request,
+        timeout: Duration = quickLookTimeout
+    ) async -> QLThumbnailRepresentation? {
+        guard !Task.isCancelled else { return nil }
+        let boxed = SendableThumbnailRequest(value: request)
+        let state = OSAllocatedUnfairLock(initialState: ThumbnailWaitState())
+        let resolve: @Sendable (SendableThumbnailRepresentation?) -> Void = { value in
+            let continuation: CheckedContinuation<SendableThumbnailRepresentation?, Never>? = state.withLock { current in
+                guard !current.finished else { return nil }
+                current.finished = true
+                current.result = value
+                let pending = current.continuation
+                current.continuation = nil
+                return pending
+            }
+            continuation?.resume(returning: value)
+        }
+
+        startQuickLookRequest(boxed, completion: resolve)
+        let timeoutTask = Task.detached(priority: .utility) {
+            try? await Task.sleep(for: timeout)
+            guard !Task.isCancelled else { return }
+            QLThumbnailGenerator.shared.cancel(boxed.value)
+            resolve(nil)
+        }
+        defer { timeoutTask.cancel() }
+
+        let boxedResult: SendableThumbnailRepresentation? = await withTaskCancellationHandler {
+            await withCheckedContinuation { continuation in
+                let immediate: (Bool, SendableThumbnailRepresentation?) = state.withLock { current in
+                    if current.finished { return (true, current.result) }
+                    current.continuation = continuation
+                    return (false, nil)
+                }
+                if immediate.0 {
+                    continuation.resume(returning: immediate.1)
+                }
+            }
+        } onCancel: {
+            QLThumbnailGenerator.shared.cancel(boxed.value)
+            resolve(nil)
+        }
+        guard !Task.isCancelled else { return nil }
+        return boxedResult?.value
+    }
+
     static func quickLookThumbnail(at url: URL, side: CGFloat, scale: CGFloat, iconMode: Bool) async -> NSImage? {
         let request = QLThumbnailGenerator.Request(
             fileAt: url,
@@ -151,13 +219,8 @@ enum FileIconCache {
             representationTypes: .thumbnail
         )
         request.iconMode = iconMode
-        let boxed = SendableThumbnailRequest(value: request)
-        let representation = await withTaskCancellationHandler {
-            try? await QLThumbnailGenerator.shared.generateBestRepresentation(for: boxed.value)
-        } onCancel: {
-            QLThumbnailGenerator.shared.cancel(boxed.value)
-        }
-        guard !Task.isCancelled, let representation, representation.type == .thumbnail else { return nil }
+        guard let representation = await generateQuickLookRepresentation(for: request),
+              representation.type == .thumbnail else { return nil }
         return representation.nsImage
     }
 
@@ -202,6 +265,9 @@ enum FileIconCache {
 
     private nonisolated static func decodeVideoThumbnail(at url: URL, maxPixelSide: Int) async -> CGImage? {
         let asset = AVURLAsset(url: url)
+        guard let tracks = try? await asset.loadTracks(withMediaType: .video), !tracks.isEmpty else {
+            return nil
+        }
         let generator = AVAssetImageGenerator(asset: asset)
         generator.appliesPreferredTrackTransform = true
         generator.maximumSize = CGSize(width: maxPixelSide, height: maxPixelSide)
@@ -227,7 +293,7 @@ enum FileIconCache {
                 scale: max(2, scale),
                 representationTypes: .icon
             )
-            if let representation = try? await QLThumbnailGenerator.shared.generateBestRepresentation(for: request) {
+            if let representation = await generateQuickLookRepresentation(for: request) {
                 return representation.nsImage
             }
         }

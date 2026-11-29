@@ -228,10 +228,10 @@ struct FinderFeaturesTests {
             try png.write(to: url, options: .atomic)
         }
 
-        func writeSolidMP4(red: UInt8, green: UInt8, blue: UInt8, to url: URL) async throws {
-            let writer = try AVAssetWriter(url: url, fileType: .mp4)
+        func writeSolidVideo(red: UInt8, green: UInt8, blue: UInt8, to url: URL) async throws {
+            let writer = try AVAssetWriter(url: url, fileType: .mov)
             let outputSettings: [String: Any] = [
-                AVVideoCodecKey: AVVideoCodecType.h264,
+                AVVideoCodecKey: AVVideoCodecType.jpeg,
                 AVVideoWidthKey: 64,
                 AVVideoHeightKey: 64
             ]
@@ -275,7 +275,10 @@ struct FinderFeaturesTests {
             CVPixelBufferUnlockBaseAddress(pixelBuffer, [])
 
             for frame in 0..<3 {
+                let readyDeadline = ContinuousClock.now + .seconds(5)
                 while !input.isReadyForMoreMediaData {
+                    try #require(writer.status == .writing, "AVAssetWriter failed: \(String(describing: writer.error))")
+                    try #require(ContinuousClock.now < readyDeadline, "Timed out waiting for AVAssetWriterInput readiness")
                     try await Task.sleep(for: .milliseconds(5))
                 }
                 let timestamp = CMTime(value: Int64(frame), timescale: 30)
@@ -287,13 +290,13 @@ struct FinderFeaturesTests {
         }
 
         let greenURL = fixture.directory.appending(path: "GreenPhoto.png")
-        let redVideoURL = fixture.directory.appending(path: "RedClip.mp4")
+        let redVideoURL = fixture.directory.appending(path: "RedClip.mov")
         let brokenVideoURL = fixture.directory.appending(path: "Broken.mp4")
         let notesURL = fixture.directory.appending(path: "Notes.txt")
         _ = try fixture.createFolder("Fake.png")
 
         try writeSolidPNG(color: NSColor(deviceRed: 0, green: 0.92, blue: 0, alpha: 1), to: greenURL)
-        try await writeSolidMP4(red: 235, green: 15, blue: 15, to: redVideoURL)
+        try await writeSolidVideo(red: 235, green: 15, blue: 15, to: redVideoURL)
         try Data("not a valid video".utf8).write(to: brokenVideoURL)
         try Data("plain text".utf8).write(to: notesURL)
 
@@ -303,7 +306,7 @@ struct FinderFeaturesTests {
         try await waitUntil { browser.entries.count == 5 }
 
         let greenEntry = try #require(browser.entries.first { $0.name == "GreenPhoto.png" })
-        let redVideoEntry = try #require(browser.entries.first { $0.name == "RedClip.mp4" })
+        let redVideoEntry = try #require(browser.entries.first { $0.name == "RedClip.mov" })
         let brokenVideoEntry = try #require(browser.entries.first { $0.name == "Broken.mp4" })
         let notesEntry = try #require(browser.entries.first { $0.name == "Notes.txt" })
         let fakeFolderEntry = try #require(browser.entries.first { $0.name == "Fake.png" })
