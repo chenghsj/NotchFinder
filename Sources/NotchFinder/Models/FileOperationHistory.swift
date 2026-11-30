@@ -20,7 +20,14 @@ final class FileOperationHistory {
     @MainActor @Observable
     final class TrashProgress {
         var current = TrashEmptyingProgress.preparing
-        @ObservationIgnored var onFinish: (() -> Void)?
+    }
+
+    @ObservationIgnored private var pendingQuit: (() -> Void)?
+
+    func deferQuitIfRunning(_ reply: @escaping () -> Void) -> Bool {
+        guard isRunning else { return false }
+        pendingQuit = reply
+        return true
     }
 
     var trashProgress: TrashProgress?
@@ -39,8 +46,15 @@ final class FileOperationHistory {
         }
     }
 
-    @ObservationIgnored private var undoStack: [[FileReversal]] = []
-    @ObservationIgnored private var redoStack: [[FileReversal]] = []
+    typealias CatalogReplay = @MainActor (Direction) -> Void
+
+    private struct Batch {
+        var files: [FileReversal]
+        var catalog: CatalogReplay?
+    }
+
+    @ObservationIgnored private var undoStack: [Batch] = []
+    @ObservationIgnored private var redoStack: [Batch] = []
     private(set) var isRunning = false
 
     func canReplay(_ direction: Direction) -> Bool {
@@ -66,7 +80,8 @@ final class FileOperationHistory {
     }
 
     private func finish(_ result: Completion, from origin: FileBrowser) {
-        let finishedTrash = trashProgress
+        let reply = pendingQuit
+        pendingQuit = nil
         if case .emptiedTrash(let message, let request) = result {
             trashProgress = nil
             trashFailure = request.map { (message, $0) }
@@ -77,32 +92,41 @@ final class FileOperationHistory {
         }
         if let deliver { deliver(result) }
         else { origin.receive(result) }
-        finishedTrash?.onFinish?()
+        reply?()
     }
 
     func clearTrashFailure() { trashFailure = nil }
 
-    func perform(_ operation: @escaping @Sendable () throws -> [FileReversal]) async -> String? {
+    func perform(updatingCatalog: (() throws -> CatalogReplay)? = nil,
+                 _ operation: @escaping @Sendable () throws -> [FileReversal]) async -> String? {
         let result = await Task.detached(priority: .userInitiated) {
             do { return (try operation(), nil as String?) }
             catch let error as LocalFileOperations.Failure { return (error.reversals, error.localizedDescription) }
             catch { return ([], error.localizedDescription) }
         }.value
         let (reversals, error) = result
-        record(reversals)
+        if error == nil, let updatingCatalog {
+            do { record(reversals, catalog: try updatingCatalog()) }
+            catch {
+                record(reversals)
+                return error.localizedDescription
+            }
+        } else {
+            record(reversals)
+        }
         return error
     }
 
-    func record(_ reversals: [FileReversal]) {
-        guard !reversals.isEmpty else { return }
-        undoStack.append(reversals)
+    func record(_ reversals: [FileReversal], catalog: CatalogReplay? = nil) {
+        guard !reversals.isEmpty || catalog != nil else { return }
+        undoStack.append(Batch(files: reversals, catalog: catalog))
         redoStack.removeAll()
     }
 
     func replay(_ direction: Direction) async -> String? {
         guard let batch = direction == .undo ? undoStack.popLast() : redoStack.popLast() else { return nil }
-        let (remaining, reversed, errors) = await Task.detached(priority: .userInitiated) {
-            var remaining = batch
+        let (remaining, reversed, errors) = await Task.detached(priority: .userInitiated) { [files = batch.files] in
+            var remaining = files
             var reversed: [FileReversal] = []
             var errors: [String] = []
             while let step = remaining.last {
@@ -120,13 +144,17 @@ final class FileOperationHistory {
             return (remaining, reversed, errors)
         }.value
 
+        let catalog = remaining.isEmpty ? batch.catalog : nil
+        catalog?(direction)
+        let pending = Batch(files: remaining, catalog: batch.catalog)
+        let inverse = Batch(files: reversed, catalog: catalog)
         switch direction {
         case .undo:
-            if !remaining.isEmpty { undoStack.append(remaining) }
-            if !reversed.isEmpty { redoStack.append(reversed) }
+            if !remaining.isEmpty { undoStack.append(pending) }
+            if !reversed.isEmpty || catalog != nil { redoStack.append(inverse) }
         case .redo:
-            if !remaining.isEmpty { redoStack.append(remaining) }
-            if !reversed.isEmpty { undoStack.append(reversed) }
+            if !remaining.isEmpty { redoStack.append(pending) }
+            if !reversed.isEmpty || catalog != nil { undoStack.append(inverse) }
         }
         return direction.errorMessage(errors)
     }

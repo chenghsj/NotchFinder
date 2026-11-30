@@ -6,66 +6,7 @@ import Testing
 @Suite(.serialized)
 @MainActor
 struct TrashRemovalTests {
-    @Test func finderTrashDelegationRequiresExactSystemTrashAndEmptyExternalTrashes() throws {
-        let fixture = try TrashTestWorkspace()
-        defer { fixture.cleanUp() }
-        let manager = FileManager.default
-        let trash = try fixture.createFolder("Trash")
-        let target = trash.appending(path: "Protected.app")
-        try manager.createDirectory(at: target, withIntermediateDirectories: false)
-        let dsStore = trash.appending(path: ".DS_Store")
-        try Data().write(to: dsStore)
-
-        var rootInfo = stat(), itemInfo = stat()
-        try #require(lstat(trash.path, &rootInfo) == 0 && lstat(target.path, &itemInfo) == 0)
-        let request = TrashRemovalRequest(directory: trash, device: rootInfo.st_dev, inode: rootInfo.st_ino,
-                                          items: [.init(name: target.lastPathComponent, inode: itemInfo.st_ino)])
-        let remaining = try request.remainingItems()
-
-        let emptyExternal = try fixture.createFolder("EmptyExtTrash")
-        let missingExternal = fixture.directory.appending(path: "MissingExtTrash")
-        #expect(request.canEmptyEntireTrashWithFinder(remaining: remaining, systemTrashDirectory: trash,
-                                                      externalTrashDirectories: [emptyExternal, missingExternal]))
-        #expect(!request.canEmptyEntireTrashWithFinder(remaining: remaining, systemTrashDirectory: fixture.directory,
-                                                       externalTrashDirectories: []))
-
-        let populatedExternal = try fixture.createFolder("PopulatedExtTrash")
-        try Data().write(to: populatedExternal.appending(path: "Other.txt"))
-        #expect(!request.canEmptyEntireTrashWithFinder(remaining: remaining, systemTrashDirectory: trash,
-                                                       externalTrashDirectories: [populatedExternal]))
-
-        let unreadableExternal = try fixture.createFolder("UnreadableExtTrash")
-        try #require(chmod(unreadableExternal.path, 0o000) == 0)
-        defer { _ = chmod(unreadableExternal.path, 0o700) }
-        #expect(!request.canEmptyEntireTrashWithFinder(remaining: remaining, systemTrashDirectory: trash,
-                                                       externalTrashDirectories: [unreadableExternal]))
-
-        let extra = trash.appending(path: "Extra.txt")
-        try Data().write(to: extra)
-        #expect(!request.canEmptyEntireTrashWithFinder(remaining: remaining, systemTrashDirectory: trash,
-                                                       externalTrashDirectories: []))
-        try manager.removeItem(at: extra)
-
-        try manager.removeItem(at: dsStore)
-        try manager.createSymbolicLink(at: dsStore, withDestinationURL: target)
-        #expect(!request.canEmptyEntireTrashWithFinder(remaining: remaining, systemTrashDirectory: trash,
-                                                       externalTrashDirectories: []))
-        try manager.removeItem(at: dsStore)
-
-        try manager.removeItem(at: target)
-        try manager.createDirectory(at: target, withIntermediateDirectories: false)
-        #expect(!request.canEmptyEntireTrashWithFinder(remaining: remaining, systemTrashDirectory: trash,
-                                                       externalTrashDirectories: []))
-    }
-
-    @Test func finderEmptyTrashOutputParsingAndAutomationRecovery() throws {
-        #expect(TrashRemovalRequest.parseFinderEmptyTrashOutput("0\n") == .succeeded)
-        #expect(TrashRemovalRequest.parseFinderEmptyTrashOutput("-128:User canceled.") == .cancelled)
-        #expect(TrashRemovalRequest.parseFinderEmptyTrashOutput("-60006:授權已取消") == .cancelled)
-        #expect(TrashRemovalRequest.parseFinderEmptyTrashOutput("-1743:Not authorized to send Apple events to Finder.")
-                == .automationDenied("Not authorized to send Apple events to Finder."))
-        #expect(TrashRemovalRequest.parseFinderEmptyTrashOutput("-50:Parameter error") == .failed("Parameter error"))
-
+    @Test func permissionFailurePreservesOnlyTheRequestedItemsForRecovery() throws {
         let fixture = try TrashTestWorkspace()
         defer { fixture.cleanUp() }
         let trash = try fixture.createFolder("Trash")
@@ -74,19 +15,12 @@ struct TrashRemovalTests {
         var rootInfo = stat(), itemInfo = stat()
         try #require(lstat(trash.path, &rootInfo) == 0 && lstat(item.path, &itemInfo) == 0)
         let request = TrashRemovalRequest(directory: trash, device: rootInfo.st_dev, inode: rootInfo.st_ino,
-                                          items: [.init(name: item.lastPathComponent, inode: itemInfo.st_ino)])
-
-        let automationFailure = #expect(throws: LocalFileOperations.Failure.self) {
-            try request.checkResult(cancelled: false, denied: true, recoveryReason: .finderAutomation,
-                                    errors: ["Not authorized to send Apple events to Finder."])
-        }
-        #expect(automationFailure?.trashRecovery?.recoveryReason == .finderAutomation)
-        #expect(automationFailure?.trashRecovery?.items.map(\.name) == [item.lastPathComponent])
+                                          items: [.init(name: item.lastPathComponent, info: itemInfo)])
 
         let permissionFailure = #expect(throws: LocalFileOperations.Failure.self) {
             try request.checkResult(cancelled: false, denied: true, errors: ["Operation not permitted"])
         }
-        #expect(permissionFailure?.trashRecovery?.recoveryReason == .permission)
+        #expect(permissionFailure?.trashRecovery?.items.map(\.name) == [item.lastPathComponent])
     }
 
     @Test func externalStagingMovesProtectedTrashItemsOutOfTrashAndRestoresOnFailure() throws {
@@ -119,8 +53,8 @@ struct TrashRemovalTests {
             device: rootInfo.st_dev,
             inode: rootInfo.st_ino,
             items: [
-                .init(name: protected.lastPathComponent, inode: protectedInfo.st_ino),
-                .init(name: lockedApp.lastPathComponent, inode: appInfo.st_ino)
+                .init(name: protected.lastPathComponent, info: protectedInfo),
+                .init(name: lockedApp.lastPathComponent, info: appInfo)
             ]
         )
         let remaining = try request.remainingItems()
@@ -156,8 +90,10 @@ struct TrashRemovalTests {
         #expect(manager.fileExists(atPath: lockedApp.path))
         #expect(try manager.contentsOfDirectory(atPath: stagingBase.path).isEmpty)
 
-        // 3. Successful execution removes only staged items while keeping unrelated items in Trash.
+        // A new Trash entry can arrive while the authorization dialog is open.
+        let later = trash.appending(path: "Later.txt")
         try request.removeViaExternalStaging(remaining: remaining, stagingBaseDirectory: stagingBase) { commands, _ in
+            try Data([7]).write(to: later)
             let stagingName = try #require(try manager.contentsOfDirectory(atPath: stagingBase.path).first)
             let stagedProtected = stagingBase.appending(path: stagingName).appending(path: "Protected")
             try #require(chmod(stagedProtected.path, 0o700) == 0)
@@ -177,6 +113,7 @@ struct TrashRemovalTests {
         }
         #expect(!manager.fileExists(atPath: protected.path))
         #expect(!manager.fileExists(atPath: lockedApp.path))
+        #expect(try Data(contentsOf: later) == Data([7]))
         #expect(try Data(contentsOf: kept) == Data("keep".utf8))
         #expect(try manager.contentsOfDirectory(atPath: stagingBase.path).isEmpty)
     }

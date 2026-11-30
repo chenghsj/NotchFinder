@@ -11,16 +11,20 @@ struct FileInfoView: View {
     @State private var calculatedSize: SizeCalculation?
     @State private var isLocked = false
     @State private var lockError: String?
-    @State private var tagRefreshRevision = 0
     @State private var newTagName = ""
     @State private var newTagColor: FinderTagColor = .red
 
     private var textSize: CGFloat { settings.interfaceSize.panelText }
     private var urls: [URL] { request.urls }
 
+    private struct IconKey: Hashable {
+        let requestID: UUID
+        let tags: [FileTag]
+    }
+
     var body: some View {
-        let _ = tagRefreshRevision
         let _ = browser.isUpdatingFiles
+        let tags = browser.showsTrash ? nil : browser.availableTags(for: urls)
         VStack(alignment: .leading, spacing: 14) {
             header
             Divider()
@@ -31,13 +35,13 @@ struct FileInfoView: View {
                         Toggle(L10n.text("已鎖定"), isOn: Binding(get: { isLocked }, set: setLocked))
                             .font(settings.panelFont(size: textSize))
                     }
-                    if let lockError {
-                        Text(lockError)
+                    if let error = lockError ?? browser.openError {
+                        Text(error)
                             .font(settings.panelFont(size: textSize - 1))
                             .foregroundStyle(.red)
                     }
-                    if !browser.showsTrash {
-                        tagsSection
+                    if let tags {
+                        tagsSection(tags)
                     }
                 }
                 .frame(maxWidth: .infinity, alignment: .leading)
@@ -71,7 +75,7 @@ struct FileInfoView: View {
         .task(id: request.id) {
             await loadMetadataAndSize()
         }
-        .task(id: "\(request.id.uuidString):\(tagRefreshRevision)") {
+        .task(id: IconKey(requestID: request.id, tags: tags?.applied ?? [])) {
             guard urls.count == 1, let first = urls.first else {
                 headerIcon = nil
                 return
@@ -144,89 +148,52 @@ struct FileInfoView: View {
         .background(.primary.opacity(0.045), in: .rect(cornerRadius: 8))
     }
 
-    private var tagsSection: some View {
-        let fallbackColors = browser.sidebar.tagColorsByName
-        let tagState = LocalFileOperations.tags(for: urls, fallbackColors: fallbackColors)
-        var seen: Set<String> = []
-        let menuTags = (browser.sidebar.allTags + tagState.ordered).filter { seen.insert($0.name).inserted }.map { tag in
-            FileTag(name: tag.name, color: fallbackColors[tag.name] ?? tag.color)
-        }
-        let targets = request.urls
-
-        return VStack(alignment: .leading, spacing: 8) {
+    private func tagsSection(_ tags: FileBrowser.TagSelection) -> some View {
+        VStack(alignment: .leading, spacing: 8) {
             HStack {
                 Text(L10n.text("標籤"))
                     .font(settings.panelFont(size: textSize - 1, weight: .semibold))
                     .foregroundStyle(.secondary)
                 Spacer()
-                if !menuTags.isEmpty {
-                    tagActionMenu(menuTags: menuTags, tagState: tagState, fallbackColors: fallbackColors, targets: targets)
+                if !tags.menu.isEmpty {
+                    tagActionMenu(tags)
                 }
             }
 
-            if tagState.ordered.isEmpty {
+            if tags.applied.isEmpty {
                 Text(L10n.text("沒有標籤"))
                     .font(settings.panelFont(size: textSize - 1))
                     .foregroundStyle(.secondary)
             } else {
-                appliedTagChips(tags: tagState.ordered, fallbackColors: fallbackColors, targets: targets)
+                appliedTagChips(tags.applied)
             }
 
             newTagInputRow
         }
     }
 
-    private func tagActionMenu(
-        menuTags: [FileTag],
-        tagState: (common: Set<String>, any: Set<String>, ordered: [FileTag]),
-        fallbackColors: [String: FinderTagColor],
-        targets: [URL]
-    ) -> some View {
+    private func tagActionMenu(_ tags: FileBrowser.TagSelection) -> some View {
         Menu(L10n.text("設定標籤")) {
-            ForEach(menuTags) { tag in
-                Button {
-                    applyTagChange {
-                        try LocalFileOperations.toggleTag(tag, on: targets, fallbackColors: fallbackColors)
-                    }
-                } label: {
-                    let mark: TagSelectionMark = if tagState.common.contains(tag.name) {
-                        .selected
-                    } else if tagState.any.contains(tag.name) {
-                        .partial
-                    } else {
-                        .none
-                    }
-                    TagMenuLabel(name: tag.name, color: tag.color, mark: mark)
-                }
-            }
-            if !tagState.any.isEmpty {
+            FileTagToggleButtons(selection: tags) { browser.toggleTag($0, on: urls) }
+            if !tags.applied.isEmpty {
                 Divider()
-                Button(L10n.text("清除標籤"), role: .destructive) {
-                    applyTagChange { try LocalFileOperations.clearTags(on: targets) }
-                }
+                Button(L10n.text("清除標籤"), role: .destructive) { browser.clearTags(on: urls) }
             }
         }
         .controlSize(.small)
         .disabled(browser.isUpdatingFiles)
     }
 
-    private func appliedTagChips(
-        tags: [FileTag],
-        fallbackColors: [String: FinderTagColor],
-        targets: [URL]
-    ) -> some View {
+    private func appliedTagChips(_ tags: [FileTag]) -> some View {
         ScrollView(.horizontal, showsIndicators: false) {
             HStack(spacing: 6) {
                 ForEach(tags) { tag in
-                    let resolvedColor = fallbackColors[tag.name] ?? tag.color
                     HStack(spacing: 5) {
-                        TagColorDot(color: resolvedColor, size: max(8, textSize - 4))
+                        TagColorDot(color: tag.color, size: max(8, textSize - 4))
                         Text(tag.name)
                             .font(settings.panelFont(size: textSize - 1))
                         Button {
-                            applyTagChange {
-                                try LocalFileOperations.removeTag(named: tag.name, from: targets, fallbackColors: fallbackColors)
-                            }
+                            browser.removeTag(named: tag.name, from: urls)
                         } label: {
                             Image(systemName: "xmark")
                                 .font(.system(size: max(8, textSize - 5), weight: .semibold))
@@ -234,6 +201,7 @@ struct FileInfoView: View {
                         }
                         .buttonStyle(.plain)
                         .accessibilityLabel(L10n.text("移除標籤"))
+                        .disabled(browser.isUpdatingFiles)
                     }
                     .padding(.horizontal, 8)
                     .padding(.vertical, 3)
@@ -270,13 +238,9 @@ struct FileInfoView: View {
     private func createAndApplyTag() {
         lockError = nil
         do {
-            let tag = try browser.sidebar.upsertTag(named: newTagName, color: newTagColor)
+            guard !browser.isUpdatingFiles else { return }
+            try browser.createTag(named: newTagName, color: newTagColor, on: urls)
             newTagName = ""
-            let targets = request.urls
-            let fallbackColors = browser.sidebar.tagColorsByName
-            applyTagChange {
-                try LocalFileOperations.addTag(tag, to: targets, fallbackColors: fallbackColors)
-            }
         } catch {
             lockError = error.localizedDescription
         }
@@ -310,7 +274,7 @@ struct FileInfoView: View {
     private var sizeSummaryText: String {
         if let calculatedSize {
             let formatted = calculatedSize.bytes.formatted(.byteCount(style: .file).locale(L10n.locale))
-            return calculatedSize.isComplete ? formatted : L10n.text("正在計算大小…")
+            return calculatedSize.isComplete ? formatted : L10n.text("部分大小：%@", formatted)
         }
         if let bytes = metadata?.directBytes {
             return bytes.formatted(.byteCount(style: .file).locale(L10n.locale))
@@ -321,7 +285,7 @@ struct FileInfoView: View {
     private var detailedSizeText: String {
         let locale = L10n.locale
         if let calculatedSize {
-            if !calculatedSize.isComplete { return L10n.text("正在計算大小…") }
+            if !calculatedSize.isComplete { return L10n.text("部分項目無法讀取") }
             let formatted = calculatedSize.bytes.formatted(.byteCount(style: .file).locale(locale))
             if metadata?.isFolder == true || urls.count > 1 {
                 let countText = L10n.text("%@ 個項目", calculatedSize.itemCount.formatted(.number.locale(locale)))
@@ -357,22 +321,6 @@ struct FileInfoView: View {
         }
     }
 
-    private func applyTagChange(_ change: @escaping @Sendable () throws -> [FileReversal]) {
-        guard !urls.isEmpty else { return }
-        Task {
-            let urls = self.urls
-            do {
-                _ = try await Task.detached(priority: .userInitiated) { try change() }.value
-                tagRefreshRevision &+= 1
-                if !(urls.count == 1 && urls.first == browser.directory) {
-                    browser.reload()
-                }
-            } catch {
-                lockError = error.localizedDescription
-            }
-        }
-    }
-
     private func loadMetadataAndSize() async {
         let targets = urls
         let showsTrash = browser.showsTrash
@@ -386,7 +334,7 @@ struct FileInfoView: View {
             calculatedSize = SizeCalculation(bytes: bytes, itemCount: 1, isComplete: true)
             return
         }
-        calculatedSize = SizeCalculation(bytes: 0, itemCount: 0, isComplete: false)
+        calculatedSize = nil
         let sizeTask = Task.detached(priority: .utility) {
             Self.computeTotalSize(of: targets)
         }

@@ -1,2 +1,1 @@
 "NSAppBundlesUsageDescription" = "ゴミ箱を空にする際に、ゴミ箱内のアプリを削除するための許可が必要です。";
-"NSAppleEventsUsageDescription" = "ゴミ箱内の保護された項目を Finder 経由で空にするための許可が必要です。";

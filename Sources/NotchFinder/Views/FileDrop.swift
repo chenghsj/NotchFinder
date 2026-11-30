@@ -70,6 +70,9 @@ struct FileDropRegion: NSViewRepresentable {
         weak var browser: FileBrowser?
         private var sequence: Int?
         private var urls: [URL]?
+        private var sourceFolders: [URL] = []
+        private var wouldNestSourceFolder = false
+        private var folderDropReadyAt: ContinuousClock.Instant?
         private var destination: FileBrowser.DropDestination?
         private var sameVolume = false
         private var highlight: NSRect? {
@@ -87,6 +90,8 @@ struct FileDropRegion: NSViewRepresentable {
 
         override func draggingEntered(_ sender: any NSDraggingInfo) -> NSDragOperation { update(sender) }
         override func draggingUpdated(_ sender: any NSDraggingInfo) -> NSDragOperation { update(sender) }
+        // AppKit must recheck the deadline even when the pointer stays still.
+        override func wantsPeriodicDraggingUpdates() -> Bool { true }
         override func draggingExited(_ sender: (any NSDraggingInfo)?) { reset() }
         override func draggingEnded(_ sender: any NSDraggingInfo) { reset() }
 
@@ -99,29 +104,52 @@ struct FileDropRegion: NSViewRepresentable {
 
         private func update(_ sender: any NSDraggingInfo) -> NSDragOperation {
             guard browser?.isUpdatingFiles == false, let target = target(at: sender.draggingLocation) else {
+                destination = nil
                 highlight = nil
                 return []
             }
             if sequence != sender.draggingSequenceNumber {
                 sequence = sender.draggingSequenceNumber
                 urls = FileDropRegion.urls(from: sender.draggingPasteboard)
+                sourceFolders = urls?.filter { url in
+                    let values = try? url.resourceValues(forKeys: [.isDirectoryKey, .isPackageKey, .isSymbolicLinkKey])
+                    return values?.isDirectory == true && values?.isPackage != true && values?.isSymbolicLink != true
+                } ?? []
                 destination = nil
             }
             guard let urls else { highlight = nil; return [] }
-            if destination != target.destination {
-                destination = target.destination
-                if case .folder(let folder) = target.destination {
-                    let volume = try? folder.resolvingSymlinksInPath().resourceValues(forKeys: [.volumeURLKey]).volume
-                    sameVolume = volume != nil && urls.allSatisfy {
-                        let parent = $0.deletingLastPathComponent().resolvingSymlinksInPath()
-                        return (try? parent.resourceValues(forKeys: [.volumeURLKey]).volume) == volume
-                    }
-                }
+            updateDestination(target.destination, sources: urls)
+            if wouldNestSourceFolder || folderDropReadyAt.map({ ContinuousClock.now < $0 }) == true {
+                highlight = nil
+                return []
             }
             let operation = FileDropRegion.operation(for: target.destination, allowed: sender.draggingSourceOperationMask,
                                                      optionDown: NSEvent.modifierFlags.contains(.option), sameVolume: sameVolume)
             highlight = operation.isEmpty ? nil : target.rect
             return operation
+        }
+
+        private func updateDestination(_ target: FileBrowser.DropDestination, sources: [URL]) {
+            guard destination != target else { return }
+            destination = target
+            wouldNestSourceFolder = false
+            folderDropReadyAt = nil
+            guard case .folder(let folder) = target else { return }
+            let resolved = folder.resolvingSymlinksInPath()
+            wouldNestSourceFolder = sourceFolders.contains { source in
+                var relationship = FileManager.URLRelationship.other
+                try? FileManager.default.getRelationship(&relationship, ofDirectoryAt: source, toItemAt: resolved)
+                return relationship == .same || relationship == .contains
+            }
+            guard !wouldNestSourceFolder else { return }
+            if case .table = scope, !sourceFolders.isEmpty {
+                folderDropReadyAt = .now.advanced(by: .milliseconds(200))
+            }
+            let volume = try? resolved.resourceValues(forKeys: [.volumeURLKey]).volume
+            sameVolume = volume != nil && sources.allSatisfy {
+                let parent = $0.deletingLastPathComponent().resolvingSymlinksInPath()
+                return (try? parent.resourceValues(forKeys: [.volumeURLKey]).volume) == volume
+            }
         }
 
         private func target(at point: NSPoint) -> (destination: FileBrowser.DropDestination, rect: NSRect)? {
@@ -138,6 +166,7 @@ struct FileDropRegion: NSViewRepresentable {
         private func reset() {
             sequence = nil
             urls = nil
+            sourceFolders = []
             destination = nil
             highlight = nil
         }

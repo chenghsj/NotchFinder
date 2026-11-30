@@ -76,45 +76,42 @@ extension FileInfoView {
     }
 
     nonisolated static func computeTotalSize(of urls: [URL]) -> SizeCalculation {
-        let keys: Set<URLResourceKey> = [.isRegularFileKey, .isDirectoryKey, .isSymbolicLinkKey, .totalFileAllocatedSizeKey, .fileSizeKey]
+        let keys: Set<URLResourceKey> = [.isRegularFileKey, .isDirectoryKey, .isSymbolicLinkKey, .fileSizeKey]
         var bytes: Int64 = 0
         var count = 0
-        let manager = FileManager.default
+        var complete = true
 
-        for root in urls {
-            if Task.isCancelled { break }
-            let values = try? root.resourceValues(forKeys: keys)
-            if values?.isSymbolicLink == true {
-                count += 1
-                bytes += Int64(values?.fileSize ?? 0)
-                continue
-            }
-            if values?.isDirectory == true {
-                count += 1
-                guard let enumerator = manager.enumerator(
-                    at: root,
-                    includingPropertiesForKeys: Array(keys),
-                    options: [],
-                    errorHandler: { _, _ in true }
-                ) else { continue }
-                for case let child as URL in enumerator {
-                    if Task.isCancelled { return SizeCalculation(bytes: bytes, itemCount: count, isComplete: false) }
-                    let childValues = try? child.resourceValues(forKeys: keys)
-                    if childValues?.isSymbolicLink == true {
-                        enumerator.skipDescendants()
-                        count += 1
-                        continue
-                    }
-                    count += 1
-                    if childValues?.isRegularFile == true {
-                        bytes += Int64(childValues?.fileSize ?? childValues?.totalFileAllocatedSize ?? 0)
-                    }
+        func countItem(_ url: URL, isSelectionRoot: Bool) -> Bool {
+            count += 1
+            do {
+                let info = try url.resourceValues(forKeys: keys)
+                if info.isSymbolicLink == true && !isSelectionRoot { return false }
+                if info.isSymbolicLink == true || info.isRegularFile == true {
+                    if let size = info.fileSize { bytes += Int64(size) }
+                    else { complete = false }
                 }
-            } else {
-                count += 1
-                bytes += Int64(values?.fileSize ?? values?.totalFileAllocatedSize ?? 0)
+                return info.isDirectory == true && info.isSymbolicLink != true
+            } catch {
+                complete = false
+                return false
             }
         }
-        return SizeCalculation(bytes: bytes, itemCount: count, isComplete: !Task.isCancelled)
+
+        let roots = urls.first(where: { $0.path == "/" }).map { [$0] } ?? LocalFileOperations.topLevelSources(urls)
+        for root in roots {
+            if Task.isCancelled { break }
+            guard countItem(root, isSelectionRoot: true) else { continue }
+            let enumerator = FileManager.default.enumerator(at: root, includingPropertiesForKeys: Array(keys),
+                                                           options: [], errorHandler: { _, _ in
+                complete = false
+                return true
+            })
+            guard let enumerator else { complete = false; continue }
+            for case let child as URL in enumerator {
+                if Task.isCancelled { break }
+                if !countItem(child, isSelectionRoot: false) { enumerator.skipDescendants() }
+            }
+        }
+        return SizeCalculation(bytes: bytes, itemCount: count, isComplete: complete && !Task.isCancelled)
     }
 }

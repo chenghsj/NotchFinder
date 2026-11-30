@@ -49,7 +49,7 @@ extension TrashRemovalRequest {
             defer { restoreUserLock(appLock) }
             do {
                 let original = try attributes(item.name, in: root)
-                guard original.st_dev == device, original.st_ino == item.inode else { continue }
+                guard item.matches(original, device: device) else { continue }
                 if isApp && original.st_mode & S_IFMT == S_IFDIR {
                     appLock = try clearUserLock(item.name, in: root, matching: original)
                 }
@@ -62,7 +62,7 @@ extension TrashRemovalRequest {
             }
             do {
                 let claimed = try attributes(claim, in: staging)
-                if claimed.st_dev == device, claimed.st_ino == item.inode {
+                if item.matches(claimed, device: device) {
                     if claimed.st_mode & S_IFMT == S_IFDIR {
                         try preflight.visit(claim, expected: item.inode, inApp: isApp) {}
                     }

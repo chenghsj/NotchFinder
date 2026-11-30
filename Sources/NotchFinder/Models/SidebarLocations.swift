@@ -56,6 +56,7 @@ final class SidebarLocations {
     private var hidden: Set<String>
     private var enabledOptionalFavorites: Set<String>
     private var hiddenVolumeKinds: Set<String>
+    @ObservationIgnored let tagEdits = SidebarTagEdits()
     private var systemTagEntries: [FinderTags.SystemTagEntry] = []
     private var discoveredTags: [FileTag] = []
     private var customTags: [FileTag]
@@ -213,7 +214,9 @@ final class SidebarLocations {
             customTags.append(FileTag(name: name, color: color))
         }
         persistTagSettings()
-        return FileTag(name: name, color: color)
+        let tag = FileTag(name: name, color: color)
+        tagEdits.catalogDidChange(name, replacement: tag)
+        return tag
     }
 
     func setTagColor(_ color: FinderTagColor, for name: String) {
@@ -222,13 +225,17 @@ final class SidebarLocations {
             customTags[index].color = color
         }
         persistTagSettings()
+        tagEdits.catalogDidChange(name, replacement: FileTag(name: name, color: color))
     }
 
     @discardableResult
-    func renameTag(_ oldName: String, to rawNewName: String) throws -> FileTag {
+    func renameTag(_ oldName: String, to rawNewName: String, color: FinderTagColor? = nil) throws -> FileTag {
         let newName = try FinderTags.checkedTagName(rawNewName)
-        let currentColor = tag(named: oldName).color
-        guard newName != oldName else { return FileTag(name: oldName, color: currentColor) }
+        let updated = FileTag(name: newName, color: color ?? tag(named: oldName).color)
+        guard newName != oldName else {
+            if let color { setTagColor(color, for: oldName) }
+            return updated
+        }
 
         if systemTagEntries.contains(where: { $0.tag.name == oldName }) {
             deletedSystemTags.insert(oldName)
@@ -236,10 +243,10 @@ final class SidebarLocations {
         deletedSystemTags.remove(newName)
         customTags.removeAll { $0.name == oldName || $0.name == newName }
         if !systemTagEntries.contains(where: { $0.tag.name == newName }) {
-            customTags.append(FileTag(name: newName, color: currentColor))
+            customTags.append(updated)
         }
         tagColorOverrides.removeValue(forKey: oldName)
-        tagColorOverrides[newName] = currentColor.rawValue
+        tagColorOverrides[newName] = updated.color.rawValue
         let wasVisible = isTagVisible(oldName)
         hiddenTags.remove(oldName)
         enabledSystemHiddenTags.remove(oldName)
@@ -251,7 +258,8 @@ final class SidebarLocations {
         }
         discoveredTags.removeAll { $0.name == oldName }
         persistTagSettings()
-        return FileTag(name: newName, color: currentColor)
+        tagEdits.catalogDidChange(oldName, replacement: updated)
+        return updated
     }
 
     func deleteTag(_ name: String) {
@@ -264,6 +272,28 @@ final class SidebarLocations {
         enabledSystemHiddenTags.remove(name)
         tagColorOverrides.removeValue(forKey: name)
         persistTagSettings()
+        tagEdits.catalogDidChange(name, replacement: nil)
+    }
+
+    // Only restore the affected names. Other tags can be edited independently in Settings.
+    func captureTags(named names: Set<String>) -> @MainActor () -> Void {
+        let custom = customTags.enumerated().filter { names.contains($0.element.name) }
+        let discovered = discoveredTags.enumerated().filter { names.contains($0.element.name) }
+        let colors = tagColorOverrides.filter { names.contains($0.key) }
+        let hidden = hiddenTags.intersection(names)
+        let enabled = enabledSystemHiddenTags.intersection(names)
+        let deleted = deletedSystemTags.intersection(names)
+        return { [self] in
+            customTags.removeAll { names.contains($0.name) }
+            for (index, tag) in custom { customTags.insert(tag, at: min(index, customTags.count)) }
+            discoveredTags.removeAll { names.contains($0.name) }
+            for (index, tag) in discovered { discoveredTags.insert(tag, at: min(index, discoveredTags.count)) }
+            for name in names { tagColorOverrides[name] = colors[name] }
+            hiddenTags = hiddenTags.subtracting(names).union(hidden)
+            enabledSystemHiddenTags = enabledSystemHiddenTags.subtracting(names).union(enabled)
+            deletedSystemTags = deletedSystemTags.subtracting(names).union(deleted)
+            persistTagSettings()
+        }
     }
 
     func refreshDiscoveredTags() {

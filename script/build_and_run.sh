@@ -10,8 +10,8 @@ PROJECT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
 BUILD_DIR="${NOTCH_FINDER_BUILD_DIR:-$PROJECT_DIR}"
 CONFIGURATION="${NOTCH_FINDER_BUILD_CONFIGURATION:-debug}"
 SIGNING_IDENTITY="${NOTCH_FINDER_SIGNING_IDENTITY:-}"
-APP_VERSION="${NOTCH_FINDER_VERSION:-0.1.4}"
-BUILD_NUMBER="${NOTCH_FINDER_BUILD_NUMBER:-5}"
+APP_VERSION="${NOTCH_FINDER_VERSION:-0.1.5}"
+BUILD_NUMBER="${NOTCH_FINDER_BUILD_NUMBER:-6}"
 UPDATE_FEED="https://raw.githubusercontent.com/chenghsj/NotchFinder/main/updates/preview.xml"
 UPDATE_PUBLIC_KEY="$(cat "$PROJECT_DIR/updates/preview-public-key.txt")"
 APP_BUNDLE="$BUILD_DIR/dist/$APP_NAME.app"
@@ -183,7 +183,6 @@ cat > "$APP_BUNDLE/Contents/Info.plist" <<PLIST
   <key>LSMinimumSystemVersion</key><string>$MACOS_MIN_VERSION</string>
   <key>LSUIElement</key><true/>
   <key>NSAppBundlesUsageDescription</key><string>Notch Finder needs permission to delete apps when you empty the Trash.</string>
-  <key>NSAppleEventsUsageDescription</key><string>Notch Finder needs permission to ask Finder to empty protected items in the Trash.</string>
   <key>NSHumanReadableCopyright</key><string>© 2026 chenghsj</string>
   <key>NSPrincipalClass</key><string>NSApplication</string>
   <key>SUFeedURL</key><string>$UPDATE_FEED</string>

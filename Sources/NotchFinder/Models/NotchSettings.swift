@@ -349,6 +349,13 @@ final class NotchSettings {
         startupFolder == .clipboard || (startupFolder == .last && defaults.bool(forKey: "lastLocationWasClipboard"))
     }
 
+    var startSearch: SpotlightFileSearch.Scope? {
+        guard startupFolder == .last, let value = defaults.string(forKey: "lastVisitedSearch") else { return nil }
+        if value == "recents" { return .recents }
+        if value.hasPrefix("tag:"), value.count > 4 { return .tag(String(value.dropFirst(4))) }
+        return nil
+    }
+
     var startDirectory: URL? {
         let path: String?
         switch startupFolder {

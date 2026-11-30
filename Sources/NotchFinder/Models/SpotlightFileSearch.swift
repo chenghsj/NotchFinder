@@ -207,7 +207,12 @@ enum SpotlightFileSearch {
                     }
                 }
                 let timeoutWork = DispatchWorkItem { [weak self] in
-                    self?.finishOnQueue(with: .success([]))
+                    guard let self else { return }
+                    if case .tag = self.scope {
+                        self.finishOnQueue(with: .failure(URLError(.timedOut)))
+                    } else {
+                        self.finishOnQueue(with: .success([]))
+                    }
                 }
                 self.timeoutWork = timeoutWork
                 queue.asyncAfter(deadline: .now() + timeout, execute: timeoutWork)

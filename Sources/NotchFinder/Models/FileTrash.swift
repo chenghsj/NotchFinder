@@ -41,42 +41,55 @@ enum FileTrash: Sendable {
         }
     }
 
-    func identityKey(for item: URL) -> String? {
+    struct OriginKeys {
+        let entry: String
+        let legacy: String?
+    }
+
+    func originKeys(for item: URL) -> OriginKeys? {
         var info = stat()
         let ok = item.withUnsafeFileSystemRepresentation { path in
             guard let path else { return false }
             return lstat(path, &info) == 0
         }
         guard ok else { return nil }
-        return "\(info.st_dev):\(info.st_ino):\(info.st_birthtimespec.tv_sec):\(info.st_birthtimespec.tv_nsec)"
+        let identity = "\(info.st_dev):\(info.st_ino):\(info.st_birthtimespec.tv_sec):\(info.st_birthtimespec.tv_nsec)"
+        let legacyIsUnambiguous = info.st_mode & S_IFMT == S_IFDIR || info.st_nlink == 1
+        return OriginKeys(entry: identity + "/" + item.lastPathComponent,
+                          legacy: legacyIsUnambiguous ? identity : nil)
     }
 
     func originalURL(for trashedItem: URL) -> URL? {
-        guard let key = identityKey(for: trashedItem) else { return nil }
+        guard let keys = originKeys(for: trashedItem) else { return nil }
         let path = Self.originsLock.withLock {
-            loadOrigins()[key]
+            let origins = loadOrigins()
+            return origins[keys.entry] ?? keys.legacy.flatMap { origins[$0] }
         }
         guard let path, path.hasPrefix("/") else { return nil }
         return URL(fileURLWithPath: path, isDirectory: trashedItem.hasDirectoryPath)
     }
 
-    func forgetOrigin(forKey key: String) {
+    func forgetOrigin(for keys: OriginKeys) {
         Self.originsLock.withLock {
             var origins = loadOrigins()
-            guard origins.removeValue(forKey: key) != nil else { return }
+            origins.removeValue(forKey: keys.entry)
+            if let legacy = keys.legacy { origins.removeValue(forKey: legacy) }
             saveOrigins(origins)
         }
     }
 
     private func recordOrigin(_ originalPath: String, for trashedItem: URL) {
-        guard let key = identityKey(for: trashedItem) else { return }
+        guard let keys = originKeys(for: trashedItem) else { return }
+        let key = keys.entry
         Self.originsLock.withLock {
             var origins = loadOrigins()
+            if let legacy = keys.legacy { origins.removeValue(forKey: legacy) }
             origins[key] = originalPath
             if origins.count > Self.maxRecordedOrigins, let trashDirectory = directory {
                 let existingKeys = Set(
                     ((try? FileManager.default.contentsOfDirectory(at: trashDirectory, includingPropertiesForKeys: nil)) ?? [])
-                        .compactMap(identityKey(for:))
+                        .compactMap(originKeys(for:))
+                        .flatMap { [$0.entry, $0.legacy].compactMap { $0 } }
                 )
                 origins = origins.filter { existingKeys.contains($0.key) || $0.key == key }
                 while origins.count > Self.maxRecordedOrigins, let victim = origins.keys.first(where: { $0 != key }) {

@@ -103,6 +103,26 @@ struct TagMenuLabel: View {
     }
 }
 
+struct FileTagToggleButtons: View {
+    let selection: FileBrowser.TagSelection
+    let toggle: (FileTag) -> Void
+
+    var body: some View {
+        ForEach(selection.menu) { tag in
+            Button { toggle(tag) } label: {
+                let mark: TagSelectionMark = if selection.common.contains(tag.name) {
+                    .selected
+                } else if selection.any.contains(tag.name) {
+                    .partial
+                } else {
+                    .none
+                }
+                TagMenuLabel(name: tag.name, color: tag.color, mark: mark)
+            }
+        }
+    }
+}
+
 struct TagColorMenuButtons: View {
     var selected: FinderTagColor? = nil
     let select: (FinderTagColor) -> Void

@@ -21,7 +21,7 @@ final class BrowserTabs {
     private(set) var showsClipboard = false
     @ObservationIgnored var onLeaveFileContent: (() -> Void)?
 
-    init(initialDirectory: URL?, settings: NotchSettings, clipboardHistory: ClipboardHistory,
+    init(initialDirectory: URL?, initialSearch: SpotlightFileSearch.Scope? = nil, settings: NotchSettings, clipboardHistory: ClipboardHistory,
          contentSource: BrowserContentRefresh.Source = .live, sidebar: SidebarLocations? = nil) {
         self.settings = settings
         self.contentSource = contentSource
@@ -29,7 +29,7 @@ final class BrowserTabs {
         self.clipboardHistory = clipboardHistory
         let fileHistory = FileOperationHistory()
         self.fileHistory = fileHistory
-        let tab = Tab(browser: FileBrowser(initialDirectory: initialDirectory, sidebar: sidebar, settings: settings,
+        let tab = Tab(browser: FileBrowser(initialDirectory: initialDirectory, initialSearch: initialSearch, sidebar: sidebar, settings: settings,
                                            contentSource: contentSource, fileHistory: fileHistory))
         items = [tab]
         active = tab
@@ -114,7 +114,7 @@ final class BrowserTabs {
         let browser = FileBrowser(initialDirectory: active.browser.directory, sidebar: active.browser.sidebar,
                                   settings: settings, contentSource: contentSource, fileHistory: fileHistory)
         browser.onPreview = active.browser.onPreview
-        browser.onConfirmDeleteImmediately = active.browser.onConfirmDeleteImmediately
+        browser.onConfirmDeletion = active.browser.onConfirmDeletion
         trackLocation(of: browser)
         let tab = Tab(browser: browser)
         items.append(tab)
@@ -132,7 +132,8 @@ final class BrowserTabs {
             let neighbor = index + 1 < items.count ? index + 1 : index - 1
             activate(items[neighbor])
         }
-        items.remove(at: index)
+        let closed = items.remove(at: index)
+        closed.browser.sidebar.tagEdits.unregister(closed.browser)
     }
 
     func cycle(forward: Bool) {
@@ -184,6 +185,8 @@ final class BrowserTabs {
 
     private func rememberLocation() {
         defaults.set(active.browser.directory.path, forKey: "lastVisitedFolder")
+        let destination = active.browser.destination
+        defaults.set(destination.spotlightSearch == nil ? nil : destination.preferenceKey, forKey: "lastVisitedSearch")
         defaults.set(showsClipboard, forKey: "lastLocationWasClipboard")
     }
 }

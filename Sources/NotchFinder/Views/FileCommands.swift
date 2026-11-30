@@ -94,31 +94,19 @@ struct FileCommands: View {
     }
 
     private var tagsMenu: some View {
-        let info = browser.availableTags(for: items)
+        let targets = browser.urls(for: items)
+        let tags = browser.availableTags(for: targets)
         return Menu(L10n.text("標籤")) {
-            ForEach(info.tags) { tag in
-                Button {
-                    browser.toggleTag(tag, on: items)
-                } label: {
-                    let mark: TagSelectionMark = if info.common.contains(tag.name) {
-                        .selected
-                    } else if info.partial.contains(tag.name) {
-                        .partial
-                    } else {
-                        .none
-                    }
-                    TagMenuLabel(name: tag.name, color: tag.color, mark: mark)
-                }
-            }
-            if !info.tags.isEmpty {
+            FileTagToggleButtons(selection: tags) { browser.toggleTag($0, on: targets) }
+            if !tags.menu.isEmpty {
                 Divider()
             }
             Button(L10n.text("新增標籤…")) {
                 browser.beginEditing(.createTag(items))
             }
-            if info.hasAny {
+            if !tags.applied.isEmpty {
                 Button(L10n.text("清除標籤"), role: .destructive) {
-                    browser.clearTags(on: items)
+                    browser.clearTags(on: targets)
                 }
             }
         }

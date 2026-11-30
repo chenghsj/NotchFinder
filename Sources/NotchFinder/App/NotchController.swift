@@ -106,13 +106,15 @@ final class NotchController: NSObject {
         self.shortcuts = shortcuts
         self.clipboardHistory = clipboardHistory
         self.focusDesktop = focusDesktop
-        tabs = BrowserTabs(initialDirectory: settings.startDirectory, settings: settings,
+        tabs = BrowserTabs(initialDirectory: settings.startDirectory, initialSearch: settings.startSearch, settings: settings,
                            clipboardHistory: clipboardHistory)
         preferredPanelSize = settings.remembersSize
             ? NotchGeometry.savedPanelSize(in: settings.defaults) : NotchGeometry.defaultPanelSize
         super.init()
         browser.onPreview = { [weak self] items in self?.panel?.preview.show(items) }
-        browser.onConfirmDeleteImmediately = { [weak self] items in self?.confirmDeleteImmediately(items) }
+        browser.onConfirmDeletion = { [weak self] origin, selection, requests in
+            self?.confirmDeletion(from: origin, selection: selection, requests: requests)
+        }
         tabs.onLeaveFileContent = { [weak self] in self?.panel?.preview.close() }
     }
 
@@ -520,6 +522,12 @@ final class NotchController: NSObject {
         guard let command = shortcuts.command(for: event) else {
             return !editingText && handleGalleryArrow(event)
         }
+        if editingText, event.modifierFlags.intersection([.command, .control]).isEmpty,
+           event.charactersIgnoringModifiers?.unicodeScalars.contains(where: {
+               !CharacterSet.controlCharacters.contains($0) && !(0xF700...0xF8FF).contains($0.value)
+           }) == true {
+            return false
+        }
         if editingText && command != .close && command != .settings && command != .filter {
             let usesModifier = !event.modifierFlags.intersection([.command, .control]).isEmpty
             if !command.isTabCommand || !usesModifier { return false }
@@ -621,53 +629,38 @@ final class NotchController: NSObject {
         openSettings?()
     }
 
-    private func confirmDeleteImmediately(_ items: Set<URL>) {
-        guard let panel, panel.isVisible, panel.attachedSheet == nil,
-              !items.isEmpty, !browser.isUpdatingFiles else { return }
-        let entries = browser.entries(matching: items)
-        guard !entries.isEmpty else { return }
+    private func confirmDeletion(from origin: FileBrowser, selection: TrashRemovalRequest.Selection,
+                                 requests: [TrashRemovalRequest]) {
+        guard origin === browser, let panel, panel.isVisible, panel.attachedSheet == nil else { return }
         panel.preview.close()
         panel.focusForInteraction()
 
         let alert = NSAlert()
         alert.alertStyle = .warning
-        if entries.count == 1, let single = entries.first {
-            alert.messageText = L10n.text("要立即刪除「%@」嗎？", single.name)
-        } else {
-            alert.messageText = L10n.text("要立即刪除這 %@ 個項目嗎？", entries.count.formatted(.number.locale(L10n.locale)))
+        let buttonTitle: String
+        switch selection {
+        case .items:
+            let items = requests.flatMap(\.items)
+            if items.count == 1, let single = items.first {
+                alert.messageText = L10n.text("要立即刪除「%@」嗎？", single.name)
+            } else {
+                alert.messageText = L10n.text("要立即刪除這 %@ 個項目嗎？", items.count.formatted(.number.locale(L10n.locale)))
+            }
+            alert.informativeText = L10n.text("所選項目將立即永久刪除。此操作無法復原。")
+            buttonTitle = L10n.text("立即刪除")
+        case .emptyTrash:
+            alert.messageText = L10n.text("要清空垃圾桶嗎？")
+            alert.informativeText = L10n.text("這會永久刪除本機垃圾桶中的所有項目，包括隱藏項目及你已鎖定的 App。此操作無法復原。")
+            buttonTitle = L10n.text("清空垃圾桶")
         }
-        alert.informativeText = L10n.text("所選項目將立即永久刪除。此操作無法復原。")
-        let delete = alert.addButton(withTitle: L10n.text("立即刪除"))
+        let delete = alert.addButton(withTitle: buttonTitle)
         delete.hasDestructiveAction = true
         delete.keyEquivalent = ""
         alert.addButton(withTitle: L10n.text("取消")).keyEquivalent = "\u{1b}"
-        let targets = Set(entries.map(\.url))
-        let targetTab = tabs.active.id
         alert.beginSheetModal(for: panel) { [weak self] response in
-            guard response == .alertFirstButtonReturn, let self else { return }
-            tabs.select(targetTab)
-            browser.deleteItemsImmediately(targets)
-        }
-    }
-
-    private func confirmEmptyTrash() {
-        guard let panel, panel.isVisible, panel.attachedSheet == nil,
-              let directory = browser.sidebar.trashDirectory, !browser.isUpdatingFiles else { return }
-        panel.preview.close()
-        panel.focusForInteraction()
-
-        let alert = NSAlert()
-        alert.alertStyle = .warning
-        alert.messageText = L10n.text("要清空垃圾桶嗎？")
-        alert.informativeText = L10n.text("這會永久刪除本機垃圾桶中的所有項目，包括隱藏項目及你已鎖定的 App。此操作無法復原。")
-        let empty = alert.addButton(withTitle: L10n.text("清空垃圾桶"))
-        empty.hasDestructiveAction = true
-        empty.keyEquivalent = ""
-        alert.addButton(withTitle: L10n.text("取消")).keyEquivalent = "\u{1b}"
-        alert.beginSheetModal(for: panel) { [weak self] response in
-            guard response == .alertFirstButtonReturn, let self else { return }
-            tabs.navigate(to: directory)
-            browser.emptyTrash()
+            guard response == .alertFirstButtonReturn else { return }
+            if case .emptyTrash(let directory) = selection { self?.tabs.navigate(to: directory) }
+            origin.deleteConfirmed(requests)
         }
     }
 
@@ -678,7 +671,10 @@ final class NotchController: NSObject {
             quickLookSources: QuickLookSources(),
             close: { [weak self] in self?.closeOrCancel() },
             openSettings: { [weak self] in self?.showSettings() },
-            confirmEmptyTrash: { [weak self] in self?.confirmEmptyTrash() },
+            confirmEmptyTrash: { [weak self] in
+                guard let browser = self?.browser, let directory = browser.sidebar.trashDirectory else { return }
+                browser.requestDeletion(.emptyTrash(directory))
+            },
             onFileSelectionChange: { [weak self] in self?.updateOpenPreview() },
             clipboardPaste: clipboardPaste,
             resizeHandle: PanelResizeHandle(

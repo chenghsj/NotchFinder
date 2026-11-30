@@ -609,20 +609,15 @@ private struct TrashRecoveryBanner: View {
     let font: Font
 
     var body: some View {
-        let isAutomation = request.recoveryReason == .finderAutomation
         let hasApp = request.items.contains { ($0.name as NSString).pathExtension.lowercased() == "app" }
-        let recoveryText = isAutomation
-            ? L10n.text("請在「自動化」設定中允許 Notch Finder 控制 Finder，再按「重試」。也可以在 Finder 選取「立即刪除⋯」。")
-            : hasApp
+        let recoveryText = hasApp
             ? L10n.text("請檢查「App 管理」是否允許 Notch Finder 刪除其他 App，再按「重試」。也可以在 Finder 選取「立即刪除⋯」。")
             : L10n.text("你可以在 Finder 選取「立即刪除⋯」，或調整權限後重試。")
         VStack(alignment: .leading, spacing: 6) {
             Text(recoveryText)
                 .fixedSize(horizontal: false, vertical: true)
             HStack {
-                if isAutomation {
-                    Button(L10n.text("自動化設定⋯"), action: FileAccess.openAutomationSettings)
-                } else if hasApp {
+                if hasApp {
                     Button(L10n.text("App 管理設定⋯"), action: FileAccess.openAppManagementSettings)
                 }
                 Button(L10n.text("在 Finder 中顯示"), action: browser.revealRemainingTrashItems)

@@ -75,7 +75,7 @@ struct PreferencesView: View {
                     switch page {
                     case .triggers: triggers
                     case .appearance: appearance
-                    case .sidebar: SidebarPreferencesView(settings: settings, locations: tabs.active.browser.sidebar)
+                    case .sidebar: SidebarPreferencesView(settings: settings, browser: tabs.active.browser)
                     case .browsing: browsing
                     case .clipboard: clipboard
                     case .shortcuts: keyBindings

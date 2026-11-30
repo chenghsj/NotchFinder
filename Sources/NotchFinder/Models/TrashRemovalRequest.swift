@@ -2,16 +2,16 @@ import Darwin
 import Foundation
 
 struct TrashRemovalRequest: Sendable {
-    enum RecoveryReason: Sendable, Equatable {
-        case permission
-        case finderAutomation
-    }
+    enum Selection: Sendable {
+        case items([URL])
+        case emptyTrash(URL)
 
-    enum FinderEmptyResult: Equatable, Sendable {
-        case succeeded
-        case cancelled
-        case automationDenied(String)
-        case failed(String)
+        func snapshot() throws -> [TrashRemovalRequest] {
+            switch self {
+            case .items(let urls): try LocalFileOperations.deletionRequests(for: urls)
+            case .emptyTrash(let directory): [try LocalFileOperations.deletionRequest(at: directory)]
+            }
+        }
     }
 
     struct AuthorizedCommandResult: Decodable, Sendable {
@@ -23,22 +23,24 @@ struct TrashRemovalRequest: Sendable {
     struct Item: Sendable {
         let name: String
         let inode: ino_t
+        private let birth: timespec
+
+        init(name: String, info: stat) {
+            self.name = name
+            inode = info.st_ino
+            birth = info.st_birthtimespec
+        }
+
+        func matches(_ info: stat, device: dev_t) -> Bool {
+            guard info.st_dev == device, info.st_ino == inode else { return false }
+            return info.st_birthtimespec.tv_sec == birth.tv_sec && info.st_birthtimespec.tv_nsec == birth.tv_nsec
+        }
     }
 
     let directory: URL
     let device: dev_t
     let inode: ino_t
     let items: [Item]
-    let recoveryReason: RecoveryReason
-
-    init(directory: URL, device: dev_t, inode: ino_t, items: [Item], recoveryReason: RecoveryReason = .permission) {
-        self.directory = directory
-        self.device = device
-        self.inode = inode
-        self.items = items
-        self.recoveryReason = recoveryReason
-    }
-
     // Revalidate after a permission dialog or a trip to System Settings. New items,
     // restored files and replacements are outside the original confirmation.
     func remainingItems() throws -> [Item] {
@@ -53,7 +55,7 @@ struct TrashRemovalRequest: Sendable {
                 if errno == ENOENT { return false }
                 throw POSIXError(POSIXErrorCode(rawValue: errno) ?? .EIO)
             }
-            return info.st_dev == device && info.st_ino == item.inode
+            return item.matches(info, device: device)
         }
     }
 
@@ -318,24 +320,10 @@ struct TrashRemovalRequest: Sendable {
         }
         let remaining = try remainingItems()
         guard !remaining.isEmpty else { return }
-        if canEmptyEntireTrashWithFinder(remaining: remaining) {
-            switch try Self.runFinderEmptyTrash() {
-            case .succeeded:
-                _ = try waitForRemainingItemsToClear()
-                try checkResult(cancelled: false, denied: true, errors: [])
-            case .cancelled:
-                try checkResult(cancelled: true, errors: [])
-            case .automationDenied(let message):
-                try checkResult(cancelled: false, denied: true, recoveryReason: .finderAutomation, errors: [message])
-            case .failed(let message):
-                try checkResult(cancelled: false, denied: true, errors: [message])
-            }
-            return
-        }
         try removeViaExternalStaging(remaining: remaining, runAuthorized: Self.runAuthorizedCommands)
     }
 
-    func checkResult(cancelled: Bool, denied: Bool = false, recoveryReason: RecoveryReason = .permission, errors: [String]) throws {
+    func checkResult(cancelled: Bool, denied: Bool = false, errors: [String]) throws {
         if cancelled {
             throw LocalFileOperations.Failure(L10n.text("已取消管理員授權，需要授權的項目仍在垃圾桶中。"))
         }
@@ -349,7 +337,7 @@ struct TrashRemovalRequest: Sendable {
             $0.contains("Operation not permitted") || $0.contains("Permission denied")
         }
         if isDenied {
-            let pending = Self(directory: directory, device: device, inode: inode, items: remaining, recoveryReason: recoveryReason)
+            let pending = Self(directory: directory, device: device, inode: inode, items: remaining)
             throw LocalFileOperations.Failure(message, trashRecovery: pending)
         }
         throw LocalFileOperations.Failure(([message] + errors).joined(separator: "\n"))

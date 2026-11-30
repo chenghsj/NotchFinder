@@ -316,59 +316,59 @@ enum LocalFileOperations {
         }
     }
 
-    static func deleteImmediately(_ items: [URL], progress: (TrashEmptyingProgress) -> Void = { _ in }) throws {
+    static func deletionRequests(for items: [URL]) throws -> [TrashRemovalRequest] {
         let sources = topLevelSources(items).filter { $0.path != "/" }
-        guard !sources.isEmpty else { return }
-        var byParent: [URL: [String]] = [:]
-        var parentOrder: [URL] = []
-        for source in sources {
-            let parent = source.deletingLastPathComponent().resolvingSymlinksInPath().standardizedFileURL
-            if byParent[parent] == nil { parentOrder.append(parent) }
-            byParent[parent, default: []].append(source.lastPathComponent)
+        let groups = Dictionary(grouping: sources) {
+            $0.deletingLastPathComponent().resolvingSymlinksInPath().standardizedFileURL
         }
-        var failures: [String] = []
-        for parent in parentOrder {
-            let descriptor = open(parent.path, O_RDONLY | O_DIRECTORY | O_NOFOLLOW | O_CLOEXEC)
-            guard descriptor >= 0 else {
-                let error = posixError()
-                for name in byParent[parent, default: []] {
-                    failures.append("\(name)（\(error.localizedDescription)）")
-                }
-                continue
+        return try groups.sorted { $0.key.path < $1.key.path }.map { parent, sources in
+            try deletionRequest(at: parent, names: sources.map(\.lastPathComponent))
+        }
+    }
+
+    static func deletionRequest(at directory: URL, names: [String]? = nil) throws -> TrashRemovalRequest {
+        let descriptor = open(directory.path, O_RDONLY | O_DIRECTORY | O_NOFOLLOW | O_CLOEXEC)
+        guard descriptor >= 0 else { throw posixError() }
+        defer { close(descriptor) }
+        var root = stat()
+        guard fstat(descriptor, &root) == 0 else { throw posixError() }
+        let candidates = try names ?? FileManager.default.contentsOfDirectory(atPath: directory.path)
+        var items: [TrashRemovalRequest.Item] = []
+        for name in candidates {
+            var info = stat()
+            guard fstatat(descriptor, name, &info, AT_SYMLINK_NOFOLLOW) == 0 else {
+                if names == nil && errno == ENOENT { continue }
+                throw posixError()
             }
-            defer { close(descriptor) }
-            var root = stat()
-            guard fstat(descriptor, &root) == 0 else {
-                failures.append("\(parent.lastPathComponent)（\(posixError().localizedDescription)）")
-                continue
+            guard info.st_dev == root.st_dev else { throw POSIXError(.EBUSY) }
+            items.append(.init(name: name, info: info))
+        }
+        return TrashRemovalRequest(directory: directory, device: root.st_dev, inode: root.st_ino, items: items)
+    }
+
+    static func deleteConfirmed(_ requests: [TrashRemovalRequest], trashDirectory: URL? = nil,
+                                authorize: (TrashRemovalRequest) throws -> Void = { try $0.removeWithAdministratorPrivileges() },
+                                progress: (TrashEmptyingProgress) -> Void = { _ in }) throws {
+        // Validate the whole selection before starting any batch. remove(from:) checks each claim again.
+        for request in requests {
+            let remaining = Set(try request.remainingItems().map(\.name))
+            if let changed = request.items.first(where: { !remaining.contains($0.name) }) {
+                throw Failure(L10n.text("「%@」已移動、刪除或替換", changed.name))
             }
-            var snapshot: [TrashRemovalRequest.Item] = []
-            for name in byParent[parent, default: []] {
-                var info = stat()
-                if fstatat(descriptor, name, &info, AT_SYMLINK_NOFOLLOW) != 0 {
-                    let code = errno
-                    if code != ENOENT {
-                        failures.append("\(name)（\(posixError(code).localizedDescription)）")
-                    }
-                } else if info.st_dev != root.st_dev {
-                    failures.append("\(name)（\(POSIXError(.EBUSY).localizedDescription)）")
-                } else {
-                    snapshot.append(.init(name: name, inode: info.st_ino))
-                }
-            }
-            guard !snapshot.isEmpty else { continue }
-            let request = TrashRemovalRequest(directory: parent, device: root.st_dev, inode: root.st_ino, items: snapshot)
+        }
+
+        var errors: [String] = []
+        var recovery: TrashRemovalRequest?
+        for request in requests {
+            let isTrashRoot = request.directory.standardizedFileURL.path == trashDirectory?.standardizedFileURL.path
             do {
-                for failure in try request.remove(from: descriptor, progress: progress) {
-                    failures.append("\(failure.name)（\(failure.message)）")
-                }
+                try remove(request, allowAuthorization: isTrashRoot, authorize: authorize, progress: progress)
             } catch {
-                failures.append("\(parent.lastPathComponent)（\(error.localizedDescription)）")
+                errors.append(error.localizedDescription)
+                if let request = (error as? Failure)?.trashRecovery { recovery = request }
             }
         }
-        if !failures.isEmpty {
-            throw Failure(failures.joined(separator: "\n"))
-        }
+        if !errors.isEmpty { throw Failure(errors.joined(separator: "\n"), trashRecovery: recovery) }
     }
 
     static func compress(_ items: [URL]) throws -> [FileReversal] {
@@ -391,54 +391,31 @@ enum LocalFileOperations {
         try perform(topLevelSources(items), verb: L10n.text("移到垃圾桶")) { try .trash($0) }
     }
 
-    static func emptyTrash(at directory: URL, only selectedNames: Set<String>? = nil,
-                           retrying request: TrashRemovalRequest? = nil,
+    static func emptyTrash(at directory: URL, retrying request: TrashRemovalRequest? = nil,
                            authorize: (TrashRemovalRequest) throws -> Void = { try $0.removeWithAdministratorPrivileges() },
                            progress: (TrashEmptyingProgress) -> Void = { _ in }) throws {
-        // Keep deletion rooted in the opened Trash even if its path changes during the operation.
+        if let request, request.directory.standardizedFileURL != directory.standardizedFileURL { throw POSIXError(.ESTALE) }
+        let snapshot = try request ?? deletionRequest(at: directory)
+        try remove(snapshot, allowAuthorization: true, authorize: authorize, progress: progress)
+    }
+
+    private static func remove(_ removal: TrashRemovalRequest, allowAuthorization: Bool,
+                               authorize: (TrashRemovalRequest) throws -> Void,
+                               progress: (TrashEmptyingProgress) -> Void) throws {
+        let directory = removal.directory
         let descriptor = open(directory.path, O_RDONLY | O_DIRECTORY | O_NOFOLLOW | O_CLOEXEC)
         guard descriptor >= 0 else { throw posixError() }
         defer { close(descriptor) }
-
         var root = stat()
-        guard fstat(descriptor, &root) == 0 else { throw POSIXError(.EIO) }
-        let items: [(name: String, expectedInode: ino_t?)]
-        if let request {
-            guard directory.standardizedFileURL == request.directory.standardizedFileURL,
-                  root.st_dev == request.device, root.st_ino == request.inode else { throw POSIXError(.ESTALE) }
-            items = try request.remainingItems().map { ($0.name, $0.inode) }
-        } else {
-            items = try FileManager.default.contentsOfDirectory(at: directory, includingPropertiesForKeys: nil)
-                .map(\.lastPathComponent)
-                .filter { selectedNames == nil || selectedNames?.contains($0) == true }
-                .map { ($0, nil) }
-        }
-        var snapshot: [TrashRemovalRequest.Item] = []
+        guard fstat(descriptor, &root) == 0 else { throw posixError() }
+        guard root.st_dev == removal.device, root.st_ino == removal.inode else { throw POSIXError(.ESTALE) }
         var failures: [String] = []
-        for (name, expectedInode) in items {
-            var info = stat()
-            let code: Int32
-            if fstatat(descriptor, name, &info, AT_SYMLINK_NOFOLLOW) != 0 {
-                code = errno
-            } else if info.st_dev != root.st_dev {
-                code = EBUSY
-            } else {
-                if expectedInode == nil || expectedInode == info.st_ino {
-                    snapshot.append(.init(name: name, inode: info.st_ino))
-                }
-                continue
-            }
-            if code != ENOENT {
-                failures.append("\(name)（\(posixError(code).localizedDescription)）")
-            }
-        }
-        let removal = TrashRemovalRequest(directory: directory, device: root.st_dev, inode: root.st_ino, items: snapshot)
         var deniedNames: Set<String> = []
         for failure in try removal.remove(from: descriptor, progress: progress) {
-            if failure.code == EACCES || failure.code == EPERM { deniedNames.insert(failure.name) }
+            if allowAuthorization && (failure.code == EACCES || failure.code == EPERM) { deniedNames.insert(failure.name) }
             else { failures.append("\(failure.name)（\(failure.message)）") }
         }
-        let denied = snapshot.filter { deniedNames.contains($0.name) }
+        let denied = removal.items.filter { deniedNames.contains($0.name) }
 
         if !denied.isEmpty {
             progress(.authorizing)
@@ -452,7 +429,7 @@ enum LocalFileOperations {
         if !failures.isEmpty { throw Failure(failures.joined(separator: "\n")) }
     }
 
-    private static func topLevelSources(_ items: [URL]) -> [URL] {
+    static func topLevelSources(_ items: [URL]) -> [URL] {
         var seen: Set<String> = []
         var folders: Set<String> = []
         var sources: [(url: URL, parent: URL)] = []

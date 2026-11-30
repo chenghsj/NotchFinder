@@ -53,7 +53,8 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuItemValidation {
         }
 
         let opensPreferences = ProcessInfo.processInfo.arguments.contains("--settings")
-        let startupDirectory = opensPreferences || settings.opensClipboardAtStartup ? nil : controller.browser.directory
+        let startupDirectory = opensPreferences || settings.opensClipboardAtStartup || !controller.browser.isBrowsingFolder
+            ? nil : controller.browser.directory
         Task { [weak self] in
             let needsPermission = await Task.detached(priority: .userInitiated) {
                 FileAccess.needsStartupPermission(for: startupDirectory)
@@ -114,8 +115,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuItemValidation {
                 sender.reply(toApplicationShouldTerminate: false)
             }
         }
-        if let progress = controller.browser.trashProgress {
-            progress.onFinish = replyWhenReady
+        if controller.browser.fileHistory.deferQuitIfRunning(replyWhenReady) {
             return .terminateLater
         }
         if updates.deferQuitForUpdateCancellation(replyWhenReady) {

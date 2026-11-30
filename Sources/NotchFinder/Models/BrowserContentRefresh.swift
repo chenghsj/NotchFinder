@@ -87,13 +87,14 @@ final class BrowserContentRefresh {
         }
     }
 
-    func navigate(to destination: FileBrowser.Destination) {
+    func navigate(to destination: FileBrowser.Destination, readWhenInactive: Bool) {
         stopWatching()
         cancelReads()
         self.destination = destination
         hasLoaded = false
         updateWatch()
-        reload()
+        if active || readWhenInactive { reload() }
+        else { deliver(.paused) }
     }
 
     func setIncludesHidden(_ value: Bool) {

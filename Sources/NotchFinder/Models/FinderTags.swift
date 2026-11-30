@@ -207,7 +207,9 @@ enum FinderTags {
 
     static func readFileTags(at url: URL, knownNames: [String]? = nil,
                              fallbackColors: [String: FinderTagColor] = [:]) -> [FileTag] {
-        let names = knownNames ?? ((try? url.resourceValues(forKeys: [.tagNamesKey]).tagNames) ?? [])
+        // Listing URLs can retain prefetched tag names across undo, redo, or an external edit.
+        let names = knownNames ?? ((try? URL(fileURLWithPath: url.path)
+            .resourceValues(forKeys: [.tagNamesKey]).tagNames) ?? [])
         guard !names.isEmpty else { return [] }
 
         let xattrEntries = readXattrEntries(atPath: url.path)

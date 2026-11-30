@@ -72,7 +72,7 @@ extension TrashRemovalRequest {
                     if errno != ENOENT { unmovable.append(item) }
                     continue
                 }
-                guard original.st_dev == device, original.st_ino == item.inode else { continue }
+                guard item.matches(original, device: device) else { continue }
                 let isApp = (item.name as NSString).pathExtension.lowercased() == "app"
                 let restoration: PinnedItemRestoration?
                 do {
@@ -100,6 +100,7 @@ extension TrashRemovalRequest {
         }
 
         let stagedRequest = Self(directory: stagingURL, device: stageInfo.st_dev, inode: stageInfo.st_ino, items: staged)
+        guard try stagedRequest.remainingItems().count == staged.count else { throw POSIXError(.ESTALE) }
         let prompt = L10n.text("Notch Finder 需要管理員授權，才能刪除垃圾桶中剩餘的受保護項目。")
         let result = try runAuthorized(stagedRequest.commands, prompt)
         restoreAndCleanUp()

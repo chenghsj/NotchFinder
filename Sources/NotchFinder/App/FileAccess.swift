@@ -50,10 +50,4 @@ enum FileAccess {
         }
     }
 
-    @MainActor
-    static func openAutomationSettings() {
-        if let url = URL(string: "x-apple.systempreferences:com.apple.preference.security?Privacy_Automation") {
-            NSWorkspace.shared.open(url)
-        }
-    }
 }

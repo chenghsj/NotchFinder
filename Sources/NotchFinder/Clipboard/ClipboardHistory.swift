@@ -234,7 +234,7 @@ final class ClipboardHistory {
             return isCurrent(snapshot) ? snapshot.contents : nil
         case .recorded(let selected):
             guard let entry = entries.first(where: { $0.id == selected.id }),
-                  entry.copiedAt.addingTimeInterval(retention.interval) > .now else { return nil }
+                  entry.isPinned || entry.copiedAt.addingTimeInterval(retention.interval) > .now else { return nil }
             return entry.contents
         }
     }

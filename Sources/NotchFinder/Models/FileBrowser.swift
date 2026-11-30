@@ -114,7 +114,7 @@ final class FileBrowser {
     var isUpdatingFiles: Bool { fileHistory.isRunning }
     @ObservationIgnored var onDirectoryChange: (() -> Void)?
     @ObservationIgnored var onPreview: (([FileEntry]) -> Void)?
-    @ObservationIgnored var onConfirmDeleteImmediately: ((Set<URL>) -> Void)?
+    @ObservationIgnored var onConfirmDeletion: ((FileBrowser, TrashRemovalRequest.Selection, [TrashRemovalRequest]) -> Void)?
     private(set) var selection: Set<URL> = []
     var filter = "" {
         didSet {
@@ -143,7 +143,7 @@ final class FileBrowser {
         self?.applyContentChange(change)
     }
 
-    init(initialDirectory: URL? = nil, sidebar: SidebarLocations? = nil, settings: NotchSettings,
+    init(initialDirectory: URL? = nil, initialSearch: SpotlightFileSearch.Scope? = nil, sidebar: SidebarLocations? = nil, settings: NotchSettings,
          contentSource: BrowserContentRefresh.Source = .live, fileHistory: FileOperationHistory = FileOperationHistory()) {
         let defaults = settings.defaults
         self.sidebar = sidebar ?? SidebarLocations(defaults: defaults)
@@ -154,10 +154,16 @@ final class FileBrowser {
         let manager = FileManager.default
         let home = manager.homeDirectoryForCurrentUser.standardizedFileURL
         let folder = Self.canonicalFolderURL(initialDirectory ?? home)
-        destination = .folder(folder)
-        displayMode = settings.displayMode(for: .folder(folder))
+        let initial: Destination = switch initialSearch {
+        case .recents: .recentItems
+        case .tag(let name): .tag(name)
+        case nil: .folder(folder)
+        }
+        destination = initial
+        displayMode = settings.displayMode(for: initial)
         lastFolder = folder
         showsHidden = settings.showsHiddenItems
+        self.sidebar.tagEdits.register(self)
     }
 
     var directory: URL { lastFolder }
@@ -485,7 +491,7 @@ final class FileBrowser {
         let chosen = urls(for: items)
         if !chosen.isEmpty {
             inspectedItems = InfoRequest(urls: chosen)
-        } else if isBrowsingFolder {
+        } else if items.isEmpty && isBrowsingFolder {
             inspectedItems = InfoRequest(urls: [directory])
         }
     }
@@ -528,64 +534,31 @@ final class FileBrowser {
     func cancelEditing() { editing = nil }
 
     func commitEditing() {
-        guard let editing else { return }
-        let input = editText
-        let tagColor = editTagColor
-        let folder = directory
-        switch editing {
-        case .createFolder, .rename:
-            if (try? LocalFileOperations.checkedName(input)) == nil {
-                openError = L10n.text("請輸入有效的名稱")
-                return
-            }
-        case .createTag, .renameTag:
-            if (try? FinderTags.checkedTagName(input)) == nil {
-                openError = L10n.text("請輸入有效的標籤名稱")
-                return
-            }
-        case .goToFolder:
-            break
-        }
-        self.editing = nil
-        switch editing {
-        case .createFolder:
-            updateFiles { try LocalFileOperations.createFolder(named: input, in: folder) }
-        case .rename(let item):
-            updateFiles { try LocalFileOperations.rename(item, to: input) }
-        case .goToFolder:
-            let path = (input.trimmingCharacters(in: .whitespacesAndNewlines) as NSString).expandingTildeInPath
-            guard !path.isEmpty else { return }
-            navigate(to: URL(fileURLWithPath: path, isDirectory: true, relativeTo: folder).absoluteURL)
-        case .createTag(let items):
-            do {
-                let created = try sidebar.upsertTag(named: input, color: tagColor)
+        guard let editing, !isUpdatingFiles else { return }
+        do {
+            switch editing {
+            case .createFolder:
+                let name = try LocalFileOperations.checkedName(editText)
+                let folder = directory
+                updateFiles { try LocalFileOperations.createFolder(named: name, in: folder) }
+            case .rename(let item):
+                let name = try LocalFileOperations.checkedName(editText)
+                updateFiles { try LocalFileOperations.rename(item, to: name) }
+            case .goToFolder:
+                let path = (editText.trimmingCharacters(in: .whitespacesAndNewlines) as NSString).expandingTildeInPath
+                if !path.isEmpty {
+                    navigate(to: URL(fileURLWithPath: path, isDirectory: true, relativeTo: directory).absoluteURL)
+                }
+            case .createTag(let items):
+                try createTag(named: editText, color: editTagColor, on: urls(for: items))
                 if !sidebar.showsTags { sidebar.showsTags = true }
-                let chosen = urls(for: items)
-                guard !chosen.isEmpty else {
-                    refreshTagColors()
-                    return
-                }
-                let fallbackColors = sidebar.tagColorsByName
-                updateFiles { try LocalFileOperations.addTag(created, to: chosen, fallbackColors: fallbackColors) }
-            } catch {
-                openError = error.localizedDescription
+            case .renameTag(let oldName):
+                let tag = FileTag(name: try FinderTags.checkedTagName(editText), color: editTagColor)
+                sidebar.tagEdits.apply(to: oldName, replacingWith: tag, from: self)
             }
-        case .renameTag(let oldName):
-            do {
-                let localCandidates = entries.map(\.url) + expandedFolders.values.flatMap { $0.map(\.url) }
-                var renamed = try sidebar.renameTag(oldName, to: input)
-                sidebar.setTagColor(tagColor, for: renamed.name)
-                renamed.color = tagColor
-                if renamed.name != oldName {
-                    renameTagInHistory(from: oldName, to: renamed.name)
-                }
-                let updatedTag = renamed
-                updateTaggedFiles(named: oldName, localCandidates: localCandidates) { targets, fallbackColors in
-                    try LocalFileOperations.replaceTag(named: oldName, with: updatedTag, on: targets, fallbackColors: fallbackColors)
-                }
-            } catch {
-                openError = error.localizedDescription
-            }
+            self.editing = nil
+        } catch {
+            openError = error.localizedDescription
         }
     }
 
@@ -597,28 +570,54 @@ final class FileBrowser {
         entries(matching: items).map(\.url)
     }
 
-    func refreshTagColors() {
+    private func refreshTagColors() {
         entries = resolveTagColors(entries)
         for (folder, children) in expandedFolders {
             expandedFolders[folder] = resolveTagColors(children)
         }
     }
 
-    func removeTagFromHistory(_ tagName: String) {
+    struct NavigationState: Equatable {
+        let destination: Destination
+        let back: [Destination]
+        let forward: [Destination]
+    }
+
+    var navigationState: NavigationState {
+        NavigationState(destination: destination, back: backHistory, forward: forwardHistory)
+    }
+
+    func restoreNavigation(_ state: NavigationState) {
+        backHistory = state.back
+        forwardHistory = state.forward
+        if destination != state.destination { load(state.destination, readWhenInactive: false) }
+        refreshTagColors()
+    }
+
+    func sidebarTagDidChange(_ name: String, replacement: FileTag?) {
+        if let replacement {
+            if replacement.name != name { renameTagInHistory(from: name, to: replacement.name) }
+            refreshTagColors()
+        } else {
+            removeTagFromHistory(name)
+        }
+    }
+
+    private func removeTagFromHistory(_ tagName: String) {
         backHistory.removeAll { $0 == .tag(tagName) }
         forwardHistory.removeAll { $0 == .tag(tagName) }
         if destination == .tag(tagName) {
-            load(.folder(lastFolder))
+            load(.folder(lastFolder), readWhenInactive: false)
         }
         compactHistory()
     }
 
-    func renameTagInHistory(from oldName: String, to newName: String) {
+    private func renameTagInHistory(from oldName: String, to newName: String) {
         let updated = Destination.tag(newName)
         backHistory = backHistory.map { $0 == .tag(oldName) ? updated : $0 }
         forwardHistory = forwardHistory.map { $0 == .tag(oldName) ? updated : $0 }
         if destination == .tag(oldName) {
-            load(updated)
+            load(updated, readWhenInactive: false)
         }
         compactHistory()
     }
@@ -729,7 +728,7 @@ final class FileBrowser {
         if !fileIconsEnabled { fileIconsEnabled = true }
     }
 
-    private func load(_ target: Destination) {
+    private func load(_ target: Destination, readWhenInactive: Bool = true) {
         installedApplicationsFolder = nil
         let wasGrouped = groupsFilesByAddedDate
         if showsRecentItems != (target == .recentItems) { tableSort = nil }
@@ -744,7 +743,7 @@ final class FileBrowser {
         editing = nil
         inspectedItems = nil
         filter = ""
-        contentRefresh.navigate(to: target)
+        contentRefresh.navigate(to: target, readWhenInactive: readWhenInactive)
         onDirectoryChange?()
     }
 

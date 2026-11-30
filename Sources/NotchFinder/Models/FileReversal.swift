@@ -96,12 +96,12 @@ struct FileReversal: Sendable {
 
     static func putBack(_ item: URL, to destination: URL, location: FileTrash = .current) throws -> Self {
         let identity = try Identity(at: item)
-        let originKey = location.identityKey(for: item)
+        let originKey = location.originKeys(for: item)
         _ = try withTemporaryUnlock(at: item, matching: identity, enabled: true) { () -> URL in
             try LocalFileOperations.moveWithoutReplacing(item, to: destination)
             return destination
         }
-        if let originKey { location.forgetOrigin(forKey: originKey) }
+        if let originKey { location.forgetOrigin(for: originKey) }
         return Self(item: destination,
                     action: .trash(emptyFolderOnly: false, unlockOwned: false, location: location),
                     previousIdentity: identity)
@@ -148,12 +148,12 @@ struct FileReversal: Sendable {
             return try Self.trash(item, emptyFolderOnly: emptyFolderOnly, unlockOwned: unlockOwned,
                                   identity: current, location: location)
         case .restore(let destination, let emptyFolderOnly, let unlockOwned, let location):
-            let originKey = location.identityKey(for: item)
+            let originKey = location.originKeys(for: item)
             _ = try Self.withTemporaryUnlock(at: item, matching: current, enabled: unlockOwned) { () -> URL in
                 try FileManager.default.moveItem(at: item, to: destination)
                 return destination
             }
-            if let originKey { location.forgetOrigin(forKey: originKey) }
+            if let originKey { location.forgetOrigin(for: originKey) }
             return Self(item: destination,
                         action: .trash(emptyFolderOnly: emptyFolderOnly, unlockOwned: unlockOwned, location: location),
                         previousIdentity: current)

@@ -279,7 +279,7 @@ struct ArchitectureRegressionTests {
             requests += 1
             #expect(Set(request.items.map(\.name)) == Set(names))
             #expect(!manager.fileExists(atPath: regular.path))
-            // Simulate changes made while the system Automation prompt is open.
+            // Simulate changes made while the system authorization prompt is open.
             for name in names {
                 try manager.setAttributes([.posixPermissions: 0o700], ofItemAtPath: trash.appendingPathComponent(name).path)
             }
@@ -313,7 +313,7 @@ struct ArchitectureRegressionTests {
         var rootInfo = stat(), itemInfo = stat()
         try #require(lstat(trash.path, &rootInfo) == 0 && lstat(item.path, &itemInfo) == 0)
         let request = TrashRemovalRequest(directory: trash, device: rootInfo.st_dev, inode: rootInfo.st_ino,
-                                          items: [.init(name: item.lastPathComponent, inode: itemInfo.st_ino)])
+                                          items: [.init(name: item.lastPathComponent, info: itemInfo)])
         let error = #expect(throws: LocalFileOperations.Failure.self) {
             try request.checkResult(cancelled: false, errors: ["find: -delete: unlink(./Contents/_CodeSignature/CodeResources): Operation not permitted"])
         }
@@ -711,10 +711,11 @@ struct ArchitectureRegressionTests {
         let browser = tabs.active.browser
         #expect(browser.trashProgress?.current == .preparing)
         var canFinishQuit = false
-        browser.trashProgress?.onFinish = {
+        let deferred = browser.fileHistory.deferQuitIfRunning {
             #expect(browser.trashProgress == nil && !browser.isUpdatingFiles)
             canFinishQuit = true
         }
+        #expect(deferred)
         #expect(!canFinishQuit)
         try await waitUntil { !browser.isUpdatingFiles }
         #expect(canFinishQuit)
@@ -895,6 +896,16 @@ struct ArchitectureRegressionTests {
         let folderEntry = try #require(controller.browser.entries.first { $0.name == folder.lastPathComponent })
         browser.contentView?.layoutSubtreeIfNeeded()
         browser.displayIfNeeded()
+        let closeKey = KeyShortcut(kVK_ANSI_X, "x")
+        try #require(shortcuts.assign(closeKey, to: .close))
+        controller.browser.beginEditing(.rename(fileEntry.id))
+        let typing = try #require(NSEvent.keyEvent(with: .keyDown, location: .zero, modifierFlags: [],
+                                                  timestamp: 0, windowNumber: browser.windowNumber, context: nil,
+                                                  characters: "x", charactersIgnoringModifiers: "x", isARepeat: false,
+                                                  keyCode: closeKey.keyCode))
+        #expect(browser.keyAction?(typing, true) == false)
+        #expect(controller.browser.editing == .rename(fileEntry.id))
+        controller.browser.cancelEditing()
         let native = try #require(QLPreviewPanel.shared())
         func sourceFrame() -> NSRect {
             browser.previewPanel(native, sourceFrameOnScreenFor: fileEntry.url as NSURL)

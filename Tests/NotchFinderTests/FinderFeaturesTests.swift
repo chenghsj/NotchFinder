@@ -63,14 +63,15 @@ struct FinderFeaturesTests {
         browser.reload()
         try await waitUntil { browser.entries.count == 2 }
         let doomedEntry = try #require(browser.entries.first { $0.name == "Doomed.txt" })
-        browser.deleteItemsImmediately([doomedEntry.id]) { _ in Issue.record("Normal access expected") }
-        try await waitUntil { !browser.isUpdatingFiles && !browser.isLoading }
+        browser.onConfirmDeletion = { origin, _, requests in origin.deleteConfirmed(requests) }
+        browser.requestDeleteImmediately([doomedEntry.id])
+        try await waitUntil { !FileManager.default.fileExists(atPath: doomedInTrash.path) && !browser.isUpdatingFiles }
         #expect(!FileManager.default.fileExists(atPath: doomedInTrash.path))
         #expect(FileManager.default.fileExists(atPath: keepInTrash.path))
 
         let nestedFolder = try fixture.createFolder("NestedDelete")
         try Data("leaf".utf8).write(to: nestedFolder.appending(path: "Leaf.txt"))
-        try LocalFileOperations.deleteImmediately([nestedFolder])
+        try LocalFileOperations.deleteConfirmed(LocalFileOperations.deletionRequests(for: [nestedFolder]))
         #expect(!FileManager.default.fileExists(atPath: nestedFolder.path))
     }
 
@@ -349,6 +350,292 @@ struct FinderFeaturesTests {
 
         let brokenThumb = await FileIconCache.loadIcon(for: brokenVideoEntry, scale: 2)
         #expect(brokenThumb.size.width > 0 && brokenThumb.size.height > 0)
+    }
+
+    @Test func inspectedFileTagsKeepCapturedTargetsAndUndoPartialWritesAcrossTabs() async throws {
+        let fixture = try FeatureTestWorkspace()
+        defer { fixture.cleanUp() }
+        let board = NSPasteboard.withUniqueName()
+        defer { board.releaseGlobally() }
+        let clipboard = ClipboardHistory(pasteboard: board, defaults: fixture.defaults,
+                                         storageURL: fixture.directory.appending(path: "history.plist"))
+        let tabs = BrowserTabs(initialDirectory: fixture.directory, settings: NotchSettings(defaults: fixture.defaults),
+                               clipboardHistory: clipboard)
+        let browser = tabs.active.browser
+        let keep = fixture.directory.appending(path: "Keep.txt")
+        let removed = fixture.directory.appending(path: "Removed.txt")
+        for url in [keep, removed] { try Data().write(to: url) }
+        tabs.setPanelVisible(true)
+        defer { tabs.setPanelVisible(false) }
+        try await waitUntil { browser.entries.count == 2 }
+        browser.showInfo([fixture.directory.appending(path: "Missing.txt")])
+        #expect(browser.inspectedItems == nil)
+        browser.showInfo(Set(browser.entries.map(\.id)))
+        let targets = try #require(browser.inspectedItems?.urls)
+        try #require(Set(targets.map(\.lastPathComponent)) == ["Keep.txt", "Removed.txt"])
+        try FileManager.default.removeItem(at: removed)
+        try browser.createTag(named: "Work", color: .red, on: targets)
+        try await waitUntil { !browser.isUpdatingFiles }
+        #expect(browser.openError?.contains("Removed.txt") == true)
+        #expect(FinderTags.readFileTags(at: keep).map(\.name) == ["Work"])
+        browser.dismissInfo()
+        tabs.add()
+        let next = tabs.active.browser
+        next.replayFileOperation(.undo)
+        try await waitUntil { !next.isUpdatingFiles }
+        #expect(FinderTags.readFileTags(at: keep).isEmpty)
+        next.replayFileOperation(.redo)
+        try await waitUntil { !next.isUpdatingFiles }
+        #expect(FinderTags.readFileTags(at: keep).map(\.name) == ["Work"])
+
+        next.showInfo()
+        let directory = try #require(next.inspectedItems?.urls)
+        #expect(directory == [next.directory])
+        next.toggleTag(FileTag(name: "Folder", color: .blue), on: directory)
+        try await waitUntil { !next.isUpdatingFiles }
+        #expect(next.availableTags(for: directory).common == ["Folder"])
+        next.clearTags(on: directory)
+        try await waitUntil { !next.isUpdatingFiles }
+        #expect(next.availableTags(for: directory).applied.isEmpty)
+        #expect(FinderTags.readFileTags(at: keep).map(\.name) == ["Work"])
+    }
+
+    @Test func sidebarTagEditsUpdateOtherTabsAndLeaveFailedSearchesRetryable() async throws {
+        let fixture = try FeatureTestWorkspace()
+        defer { fixture.cleanUp() }
+        let board = NSPasteboard.withUniqueName()
+        defer { board.releaseGlobally() }
+        let clipboard = ClipboardHistory(pasteboard: board, defaults: fixture.defaults,
+                                         storageURL: fixture.directory.appending(path: "history.plist"))
+        let old = FileTag(name: "Before", color: .red)
+        let new = FileTag(name: "After", color: .blue)
+        let file = fixture.directory.appending(path: "Tagged.txt")
+        try Data().write(to: file)
+        try FinderTags.writeFileTags([old], to: file)
+        let indexed = try await FileBrowser.readContents(of: fixture.directory, includeHidden: false)
+        var searches: [String] = []
+        let source = BrowserContentRefresh.Source(read: { target, hidden in
+            if case .tag(let name) = target {
+                searches.append(name)
+                if searches.count == 1 { throw URLError(.timedOut) }
+                return name == old.name ? indexed : []
+            }
+            return try await FileBrowser.readContents(at: target, includeHidden: hidden)
+        }, searchUpdates: { _, _ in AsyncThrowingStream { $0.yield(indexed); $0.finish() } })
+        let tabs = BrowserTabs(initialDirectory: fixture.directory, settings: NotchSettings(defaults: fixture.defaults),
+                               clipboardHistory: clipboard, contentSource: source)
+        tabs.setPanelVisible(true)
+        defer { tabs.setPanelVisible(false) }
+        let onTag = tabs.active
+        try onTag.browser.sidebar.upsertTag(named: old.name, color: old.color)
+        onTag.browser.showTag(old.name)
+        tabs.add()
+        let inHistory = tabs.active
+        inHistory.browser.showTag(old.name)
+        inHistory.browser.goBack()
+        tabs.add()
+        let origin = tabs.active.browser
+        func rename() {
+            origin.beginEditing(.renameTag(old.name))
+            origin.editText = new.name
+            origin.editTagColor = new.color
+            origin.commitEditing()
+        }
+        rename()
+        try await waitUntil { !origin.isUpdatingFiles }
+        #expect(origin.openError != nil)
+        #expect(origin.sidebar.allTags.contains(old))
+        #expect(FinderTags.readFileTags(at: file) == [old])
+        #expect(onTag.browser.destination == .tag(old.name))
+
+        rename()
+        try await waitUntil { !origin.isUpdatingFiles }
+        #expect(origin.sidebar.allTags.contains(new))
+        #expect(!origin.sidebar.allTags.contains(old))
+        #expect(FinderTags.readFileTags(at: file) == [new])
+        #expect(onTag.browser.destination == .tag(new.name))
+        #expect(searches == [old.name, old.name])
+        origin.replayFileOperation(.undo)
+        try await waitUntil { !origin.isUpdatingFiles }
+        #expect(origin.sidebar.allTags.contains(old) && !origin.sidebar.allTags.contains(new))
+        #expect(FinderTags.readFileTags(at: file) == [old])
+        #expect(onTag.browser.destination == .tag(old.name))
+        origin.replayFileOperation(.redo)
+        try await waitUntil { !origin.isUpdatingFiles }
+        #expect(onTag.browser.destination == .tag(new.name))
+        #expect(FinderTags.readFileTags(at: file) == [new])
+        tabs.select(inHistory.id)
+        tabs.goForward()
+        #expect(inHistory.browser.destination == .tag(new.name))
+        tabs.navigate(to: fixture.directory)
+        try await waitUntil { inHistory.browser.entries.contains { $0.name == file.lastPathComponent } }
+        inHistory.browser.deleteSidebarTag(new.name)
+        try await waitUntil { !inHistory.browser.isUpdatingFiles }
+        #expect(!origin.sidebar.allTags.contains(new))
+        #expect(FinderTags.readFileTags(at: file).isEmpty)
+        #expect(onTag.browser.destination == .folder(fixture.directory))
+        #expect(!inHistory.browser.canGoBack)
+        #expect(searches == [old.name, old.name, new.name])
+
+        inHistory.browser.replayFileOperation(.undo)
+        try await waitUntil { !inHistory.browser.isUpdatingFiles }
+        #expect(origin.sidebar.allTags.contains(new))
+        #expect(onTag.browser.destination == .tag(new.name))
+        #expect(FinderTags.readFileTags(at: file) == [new])
+        inHistory.browser.replayFileOperation(.redo)
+        try await waitUntil { !inHistory.browser.isUpdatingFiles }
+        #expect(!origin.sidebar.allTags.contains(new))
+        #expect(onTag.browser.destination == .folder(fixture.directory))
+        #expect(FinderTags.readFileTags(at: file).isEmpty)
+
+        // Settings edits the sidebar catalog only. Its deletion still repairs every tab.
+        try origin.sidebar.upsertTag(named: old.name, color: old.color)
+        try FinderTags.writeFileTags([old], to: file)
+        tabs.select(onTag.id)
+        tabs.showTag(old.name)
+        tabs.select(inHistory.id)
+        tabs.showTag(old.name)
+        tabs.goBack()
+        origin.sidebar.deleteTag(old.name)
+        #expect(onTag.browser.destination == .folder(fixture.directory))
+        #expect(!inHistory.browser.canGoForward)
+        #expect(FinderTags.readFileTags(at: file) == [old])
+        #expect(searches == [old.name, old.name, new.name])
+    }
+
+    @Test func deleteConfirmationKeepsTheSelectedParentAndOriginalItem() async throws {
+        let fixture = try FeatureTestWorkspace()
+        defer { fixture.cleanUp() }
+        let manager = FileManager.default
+        let trash = try fixture.createFolder("Trash")
+        let folder = try fixture.createFolder("Trash/Folder")
+        let top = trash.appending(path: "report.txt")
+        let child = folder.appending(path: "report.txt")
+        try Data([1]).write(to: top)
+        try Data([2]).write(to: child)
+        let browser = FileBrowser(initialDirectory: trash, sidebar: SidebarLocations(defaults: fixture.defaults, trashDirectory: trash),
+                                  settings: NotchSettings(defaults: fixture.defaults))
+        browser.reload()
+        try await waitUntil { browser.entries.count == 2 }
+        let entry = try #require(browser.entries.first(where: { $0.isFolder }))
+        browser.toggleExpansion(of: entry, animateLayout: false)
+        try await waitUntil { browser.expandedFolders[entry.url]?.count == 1 }
+        let selected = try #require(browser.expandedFolders[entry.url]?.first?.id)
+        var confirmed: [TrashRemovalRequest] = []
+        browser.onConfirmDeletion = { _, _, requests in confirmed = requests }
+        browser.requestDeleteImmediately([selected])
+        try await waitUntil { confirmed.count == 1 }
+        let saved = folder.appending(path: "saved.txt")
+        try manager.moveItem(at: child, to: saved)
+        try Data([3]).write(to: child)
+        browser.deleteConfirmed(confirmed)
+        try await waitUntil { !browser.isUpdatingFiles }
+        #expect(browser.openError != nil)
+        #expect(try Data(contentsOf: child) == Data([3]))
+        #expect(try Data(contentsOf: top) == Data([1]))
+        browser.onConfirmDeletion = { origin, _, requests in origin.deleteConfirmed(requests) }
+        browser.requestDeleteImmediately([selected])
+        try await waitUntil { !manager.fileExists(atPath: child.path) && !browser.isUpdatingFiles }
+        #expect(!manager.fileExists(atPath: child.path))
+        #expect(try Data(contentsOf: saved) == Data([2]))
+        #expect(try Data(contentsOf: top) == Data([1]))
+
+        let snapshot = try LocalFileOperations.deletionRequest(at: trash)
+        let later = trash.appending(path: "Later.txt")
+        try Data([4]).write(to: later)
+        try LocalFileOperations.deleteConfirmed([snapshot], trashDirectory: trash) { _ in
+            Issue.record("Unexpected authorization")
+        }
+        #expect(try manager.contentsOfDirectory(atPath: trash.path) == ["Later.txt"])
+    }
+
+    @Test func putBackDistinguishesHardLinksAndSupportsLegacyOrigins() throws {
+        let fixture = try FeatureTestWorkspace()
+        defer { fixture.cleanUp() }
+        let manager = FileManager.default
+        let trash = FileTrash.isolated(try fixture.createFolder("Trash"))
+        let first = fixture.directory.appending(path: "a.txt")
+        let second = fixture.directory.appending(path: "b.txt")
+        try Data([9]).write(to: first)
+        try manager.linkItem(at: first, to: second)
+        let a = try trash.move(first)
+        let b = try trash.move(second)
+        #expect(trash.originalURL(for: a)?.path == first.resolvingSymlinksInPath().path)
+        #expect(trash.originalURL(for: b)?.path == second.resolvingSymlinksInPath().path)
+        let parent = try #require(trash.directory)
+        _ = try LocalFileOperations.putBack([a, b], from: parent, location: trash)
+        #expect(try Data(contentsOf: first) == Data([9]))
+        #expect(try Data(contentsOf: second) == Data([9]))
+
+        let legacySource = fixture.directory.appending(path: "legacy.txt")
+        try Data().write(to: legacySource)
+        let trashed = try trash.move(legacySource)
+        let legacyKey = try #require(trash.originKeys(for: trashed)?.legacy)
+        let legacy = [legacyKey: legacySource.path]
+        try PropertyListEncoder().encode(legacy).write(to: fixture.directory.appending(path: ".notchfinder-trash-origins.plist"))
+        #expect(trash.originalURL(for: trashed)?.path == legacySource.path)
+        _ = try LocalFileOperations.putBack([trashed], from: parent, location: trash)
+        #expect(manager.fileExists(atPath: legacySource.path))
+    }
+
+    @Test func fileInfoCountsOverlappingSelectionsOnceAndReportsUnreadableContents() throws {
+        let fixture = try FeatureTestWorkspace()
+        defer { fixture.cleanUp() }
+        let parent = try fixture.createFolder("Parent")
+        let child = parent.appending(path: "Child.txt")
+        try Data(repeating: 42, count: 60).write(to: child)
+        let size = FileInfoView.computeTotalSize(of: [child, parent, child])
+        #expect(size.isComplete && size.bytes == 60 && size.itemCount == 2)
+        let restricted = try fixture.createFolder("Parent/Private")
+        try Data([0]).write(to: restricted.appending(path: "hidden.txt"))
+        try #require(chmod(restricted.path, 0) == 0)
+        defer { _ = chmod(restricted.path, 0o700) }
+        let partial = FileInfoView.computeTotalSize(of: [parent])
+        #expect(!partial.isComplete && partial.bytes == 60)
+    }
+
+    @Test func lastLocationRestoresVirtualLocationsAndLegacyFolder() throws {
+        let fixture = try FeatureTestWorkspace()
+        defer { fixture.cleanUp() }
+        let defaults = fixture.defaults
+        let settings = NotchSettings(defaults: defaults)
+        settings.startupFolder = .last
+        defaults.set(fixture.directory.path, forKey: "lastVisitedFolder")
+        let board = NSPasteboard.withUniqueName()
+        defer { board.releaseGlobally() }
+        let history = ClipboardHistory(pasteboard: board, defaults: defaults, storageURL: fixture.directory.appending(path: "history"))
+        func launch() -> BrowserTabs {
+            NotchController(settings: NotchSettings(defaults: defaults), shortcuts: PanelShortcuts(defaults: defaults),
+                            clipboardHistory: history).tabs
+        }
+        let tabs = launch()
+        #expect(tabs.active.browser.directory.path == fixture.directory.path)
+        tabs.showRecentItems()
+        #expect(launch().active.browser.showsRecentItems)
+        tabs.showTag("Group:1")
+        #expect(launch().active.browser.destination == .tag("Group:1"))
+        tabs.showClipboard()
+        #expect(settings.opensClipboardAtStartup && settings.startSearch == .tag("Group:1"))
+        tabs.navigate(to: fixture.directory)
+        #expect(settings.startSearch == nil && !settings.opensClipboardAtStartup)
+    }
+
+    @Test func quitWaitsForAnOrdinaryFileOperation() async throws {
+        let fixture = try FeatureTestWorkspace()
+        defer { fixture.cleanUp() }
+        let browser = FileBrowser(initialDirectory: fixture.directory, settings: NotchSettings(defaults: fixture.defaults))
+        let history = browser.fileHistory
+        let execute = try #require(history.reserve(from: browser))
+        var replied = false
+        let deferred = history.deferQuitIfRunning {
+            #expect(!history.isRunning)
+            replied = true
+        }
+        #expect(deferred)
+        #expect(!replied && history.trashProgress == nil)
+        execute { .files(nil) }
+        try await waitUntil { replied }
+        #expect(!history.deferQuitIfRunning { Issue.record("Unexpected reply") })
     }
 
     @Test func tabStripShowsDividersOnlyBetweenAdjacentInactiveTabs() throws {

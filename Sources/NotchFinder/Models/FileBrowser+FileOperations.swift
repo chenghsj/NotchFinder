@@ -69,76 +69,50 @@ extension FileBrowser {
 
     // MARK: - Finder Tags
 
-    func availableTags(for items: Set<URL>) -> (tags: [FileTag], common: Set<String>, partial: Set<String>, hasAny: Bool) {
-        let chosen = urls(for: items)
-        guard !chosen.isEmpty else { return (sidebar.allTags, [], [], false) }
+    struct TagSelection {
+        let menu: [FileTag]
+        let applied: [FileTag]
+        let common: Set<String>
+        let any: Set<String>
+    }
+
+    func availableTags(for targets: [URL]) -> TagSelection {
         let fallbackColors = sidebar.tagColorsByName
-        let state = LocalFileOperations.tags(for: chosen, fallbackColors: fallbackColors)
+        let state = LocalFileOperations.tags(for: targets, fallbackColors: fallbackColors)
+        let applied = state.ordered.map { FileTag(name: $0.name, color: fallbackColors[$0.name] ?? $0.color) }
         var seen: Set<String> = []
-        var merged: [FileTag] = []
-        for tag in sidebar.allTags + state.ordered where seen.insert(tag.name).inserted {
-            let color = fallbackColors[tag.name] ?? tag.color
-            merged.append(FileTag(name: tag.name, color: color))
-        }
-        let partial = state.any.subtracting(state.common)
-        return (merged, state.common, partial, !state.any.isEmpty)
+        let menu = (sidebar.allTags + applied).filter { seen.insert($0.name).inserted }
+        return TagSelection(menu: menu, applied: applied, common: state.common, any: state.any)
     }
 
-    func toggleTag(_ tag: FileTag, on items: Set<URL>) {
-        let chosen = urls(for: items)
-        guard !chosen.isEmpty else { return }
+    func toggleTag(_ tag: FileTag, on targets: [URL]) {
         let fallbackColors = sidebar.tagColorsByName
-        updateFiles { try LocalFileOperations.toggleTag(tag, on: chosen, fallbackColors: fallbackColors) }
+        updateFiles { try LocalFileOperations.toggleTag(tag, on: targets, fallbackColors: fallbackColors) }
     }
 
-    func removeTag(named name: String, from items: Set<URL>) {
-        let chosen = urls(for: items)
-        guard !chosen.isEmpty else { return }
+    func removeTag(named name: String, from targets: [URL]) {
         let fallbackColors = sidebar.tagColorsByName
-        updateFiles { try LocalFileOperations.removeTag(named: name, from: chosen, fallbackColors: fallbackColors) }
+        updateFiles { try LocalFileOperations.removeTag(named: name, from: targets, fallbackColors: fallbackColors) }
     }
 
-    func clearTags(on items: Set<URL>) {
-        let chosen = urls(for: items)
-        guard !chosen.isEmpty else { return }
-        updateFiles { try LocalFileOperations.clearTags(on: chosen) }
+    func clearTags(on targets: [URL]) {
+        updateFiles { try LocalFileOperations.clearTags(on: targets) }
+    }
+
+    func createTag(named name: String, color: FinderTagColor, on targets: [URL]) throws {
+        guard !isUpdatingFiles else { return }
+        let tag = try sidebar.upsertTag(named: name, color: color)
+        guard !targets.isEmpty else { return }
+        let colors = sidebar.tagColorsByName
+        updateFiles { try LocalFileOperations.addTag(tag, to: targets, fallbackColors: colors) }
     }
 
     func setSidebarTagColor(_ color: FinderTagColor, for tagName: String) {
-        sidebar.setTagColor(color, for: tagName)
-        let localCandidates = entries.map(\.url) + expandedFolders.values.flatMap { $0.map(\.url) }
-        refreshTagColors()
-        let updated = FileTag(name: tagName, color: color)
-        updateTaggedFiles(named: tagName, localCandidates: localCandidates) { targets, fallbackColors in
-            try LocalFileOperations.replaceTag(named: tagName, with: updated, on: targets, fallbackColors: fallbackColors)
-        }
+        sidebar.tagEdits.apply(to: tagName, replacingWith: FileTag(name: tagName, color: color), from: self)
     }
 
     func deleteSidebarTag(_ tagName: String) {
-        let localCandidates = entries.map(\.url) + expandedFolders.values.flatMap { $0.map(\.url) }
-        sidebar.deleteTag(tagName)
-        removeTagFromHistory(tagName)
-        updateTaggedFiles(named: tagName, localCandidates: localCandidates) { targets, fallbackColors in
-            try LocalFileOperations.removeTag(named: tagName, from: targets, fallbackColors: fallbackColors)
-        }
-    }
-
-    func updateTaggedFiles(
-        named tagName: String,
-        localCandidates: [URL],
-        operation: @escaping @Sendable ([URL], [String: FinderTagColor]) throws -> [FileReversal]
-    ) {
-        guard !isUpdatingFiles else { return }
-        let fallbackColors = sidebar.tagColorsByName
-        let source = contentSource
-        runFileOperation { [fileHistory] in
-            let spotlightURLs = (try? await source.read(.tag(tagName), true).map(\.url)) ?? []
-            var seen: Set<String> = []
-            let targets = (localCandidates + spotlightURLs).filter { seen.insert($0.standardizedFileURL.path).inserted }
-            return .files(await fileHistory.perform {
-                try operation(targets, fallbackColors)
-            })
-        }
+        sidebar.tagEdits.apply(to: tagName, replacingWith: nil, from: self)
     }
 
     // MARK: - File Operations & Trash
@@ -266,34 +240,37 @@ extension FileBrowser {
     }
 
     func requestDeleteImmediately(_ items: Set<URL>) {
-        let chosen = Set(urls(for: items))
-        guard !chosen.isEmpty, !isUpdatingFiles else { return }
-        if let confirm = onConfirmDeleteImmediately {
-            confirm(chosen)
-        } else {
-            deleteItemsImmediately(chosen)
-        }
-    }
-
-    func deleteItemsImmediately(_ items: Set<URL>,
-                                authorize: @escaping @Sendable (TrashRemovalRequest) throws -> Void = { try $0.removeWithAdministratorPrivileges() }) {
         let chosen = urls(for: items)
         guard !chosen.isEmpty else { return }
-        if showsTrash {
-            emptyTrash(only: Set(chosen.map(\.lastPathComponent)), authorize: authorize)
-            return
-        }
-        runDestructiveRemoval { progress in
-            try LocalFileOperations.deleteImmediately(chosen, progress: progress)
+        requestDeletion(.items(chosen))
+    }
+
+    func requestDeletion(_ selection: TrashRemovalRequest.Selection) {
+        guard !isUpdatingFiles, let confirm = onConfirmDeletion else { return }
+        let location = destination
+        Task {
+            do {
+                let requests = try await Task.detached(priority: .userInitiated) { try selection.snapshot() }.value
+                guard destination == location, !isUpdatingFiles, requests.contains(where: { !$0.items.isEmpty }) else { return }
+                confirm(self, selection, requests)
+            } catch {
+                if destination == location { showOperationMessage(error.localizedDescription) }
+            }
         }
     }
 
-    func emptyTrash(only selectedNames: Set<String>? = nil,
-                    retrying request: TrashRemovalRequest? = nil,
+    func deleteConfirmed(_ requests: [TrashRemovalRequest]) {
+        let trashDirectory = sidebar.trashDirectory
+        runDestructiveRemoval { progress in
+            try LocalFileOperations.deleteConfirmed(requests, trashDirectory: trashDirectory, progress: progress)
+        }
+    }
+
+    func emptyTrash(retrying request: TrashRemovalRequest? = nil,
                     authorize: @escaping @Sendable (TrashRemovalRequest) throws -> Void = { try $0.removeWithAdministratorPrivileges() }) {
         guard let directory = sidebar.trashDirectory else { return }
         runDestructiveRemoval { progress in
-            try LocalFileOperations.emptyTrash(at: directory, only: selectedNames, retrying: request, authorize: authorize, progress: progress)
+            try LocalFileOperations.emptyTrash(at: directory, retrying: request, authorize: authorize, progress: progress)
         }
     }
 

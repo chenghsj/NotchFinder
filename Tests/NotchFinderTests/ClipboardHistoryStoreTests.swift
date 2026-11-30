@@ -139,6 +139,11 @@ struct ClipboardHistoryStoreTests {
         history.finishSaving()
         #expect(history.entries.map(\.contents) == [.text("Pinned Forever")])
         #expect(history.entries.first?.isPinned == true)
+        let expiredRow = try #require(history.timeline.rows.first)
+        #expect(history.availableContents(for: expiredRow) == expiredPinned.contents)
+        #expect(history.restore(expiredRow) != nil)
+        #expect(board.string(forType: .string) == "Pinned Forever")
+        board.clearContents()
 
         history.setPreviewVisible(true)
         history.setRecording(true)

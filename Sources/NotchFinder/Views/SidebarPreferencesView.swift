@@ -3,12 +3,14 @@ import SwiftUI
 
 struct SidebarPreferencesView: View {
     @Bindable var settings: NotchSettings
-    @Bindable var locations: SidebarLocations
+    let browser: FileBrowser
+    private var locations: SidebarLocations { browser.sidebar }
     @State private var newTagName = ""
     @State private var newTagColor: FinderTagColor = .red
     @State private var tagError: String?
 
     var body: some View {
+        @Bindable var locations = browser.sidebar
         Form {
             Section {
                 Toggle(isOn: $locations.showsRecents) {
@@ -50,6 +52,7 @@ struct SidebarPreferencesView: View {
                         Button(L10n.text("新增"), action: addTag)
                             .disabled(newTagName.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty)
                     }
+                    .disabled(browser.isUpdatingFiles)
                     if let tagError {
                         Text(tagError)
                             .font(.caption)
@@ -101,10 +104,12 @@ struct SidebarPreferencesView: View {
             .menuStyle(.borderlessButton)
             .fixedSize()
             .accessibilityLabel(L10n.text("設定標籤"))
+            .disabled(browser.isUpdatingFiles)
         }
     }
 
     private func addTag() {
+        guard !browser.isUpdatingFiles else { return }
         tagError = nil
         do {
             _ = try locations.upsertTag(named: newTagName, color: newTagColor)

@@ -88,22 +88,30 @@ struct NotchPanelHistoryTests {
     #expect(controller.browser.directory == next)
     #expect(firstTab.browser.directory == previous)
 
-    // Snapped-back or incomplete scroll swipes must not navigate even when the physical phase ended.
+    // Snapped-back or zero-amount scroll swipes must not navigate even when tracking completes.
     panel.scrollWheel(with: HistoryScrollEvent(dx: 20, steps: [
-        (0.4, .ended, false),
+        (0.4, .cancelled, false),
+        (0, [], true)
+    ]))
+    #expect(controller.browser.directory == next)
+    panel.scrollWheel(with: HistoryScrollEvent(dx: 20, steps: [
+        (0, .ended, false),
         (0, [], true)
     ]))
     #expect(controller.browser.directory == next)
 
-    // Reversed swipe that finishes at -1 follows the completed gestureAmount direction.
+    // Committed swipe navigates immediately on phase == .ended without waiting for isComplete.
     panel.scrollWheel(with: HistoryScrollEvent(dx: 20))
     try #require(controller.browser.directory == (swipingEnabled ? previous : next))
     if swipingEnabled {
-        panel.scrollWheel(with: HistoryScrollEvent(dx: -20, steps: [
+        let forward = HistoryScrollEvent(dx: -20, steps: [
             (-0.3, .ended, false),
             (-1, [], true)
-        ]))
+        ])
+        panel.scrollWheel(with: forward)
         #expect(controller.browser.directory == next)
+        #expect(forward.deliveredSteps == 1)
+        #expect(forward.didStop)
     }
 
     // Forward swipe must not dismiss Clipboard; only Back closes Clipboard and stays on next.
@@ -445,7 +453,7 @@ struct NotchPanelHistoryTests {
 }
 
 @MainActor
-@Test func backNavigationCanonicalizesFoldersAndSkipsRemovedOrDuplicateHistory() throws {
+@Test func backNavigationCanonicalizesFoldersAndSkipsRemovedOrDuplicateHistory() async throws {
     let suite = "local.notchfinder.history-canonical-tests.\(UUID())"
     let defaults = try #require(UserDefaults(suiteName: suite))
     defer { defaults.removePersistentDomain(forName: suite) }
@@ -532,6 +540,7 @@ struct NotchPanelHistoryTests {
     tagBrowser.beginEditing(.renameTag("OldTag"))
     tagBrowser.editText = "NewTag"
     tagBrowser.commitEditing()
+    try await waitUntil { !tagBrowser.isUpdatingFiles }
     tagBrowser.goBack()
     #expect(tagBrowser.destination == .tag("NewTag"))
 
@@ -540,9 +549,344 @@ struct NotchPanelHistoryTests {
     deletedTagBrowser.navigate(to: desktop)
     deletedTagBrowser.showTag("NewTag")
     deletedTagBrowser.deleteSidebarTag("NewTag")
+    try await waitUntil { !deletedTagBrowser.isUpdatingFiles }
     #expect(deletedTagBrowser.destination == .folder(desktop))
     deletedTagBrowser.goBack()
     #expect(deletedTagBrowser.destination == .folder(home))
+}
+
+@Test func swipeTracksOneGestureAcrossRespondersAndRejectsStaleCompletions() throws {
+    let host = TestHistorySwipeHost()
+    let swipe = PanelHistorySwipe(host: host)
+    func dispatch(_ event: NSEvent) -> Bool {
+        var passed = false
+        swipe.dispatch(event) { passed = true }
+        return passed
+    }
+    host.target = .scrollable
+    #expect(dispatch(HistoryScrollEvent(dx: 15)))
+    #expect(host.updates.isEmpty)
+
+    host.target = .none
+    #expect(dispatch(HistoryScrollEvent(dx: 1, dy: 1)))
+    #expect(!dispatch(HistoryScrollEvent(dx: 8, phase: .changed)))
+    #expect(host.scrollCancellations == 1)
+    let previous = try #require(host.updates.first)
+    host.tab = UUID()
+    #expect(previous(0.8, .ended, true))
+    #expect(host.navigations.isEmpty)
+
+    host.target = .deferred
+    let deferred = HistoryScrollEvent(dx: -15)
+    swipe.dispatch(deferred) {
+        #expect(swipe.handleResponderEvent(deferred))
+        #expect(swipe.handleResponderEvent(deferred))
+    }
+    #expect(host.updates.count == 2)
+    #expect(previous(1, .ended, true))
+    let current = try #require(host.updates.last)
+    #expect(current(-0.3, .ended, false))
+    #expect(current(-1, [], true))
+    #expect(host.navigations == [true])
+    #expect(!dispatch(HistoryScrollEvent(dx: -5, phase: [], momentumPhase: .changed)))
+    #expect(!dispatch(HistoryScrollEvent(dx: 0, phase: [], momentumPhase: .ended)))
+    #expect(dispatch(HistoryScrollEvent(dx: -5, phase: [], momentumPhase: .changed)))
+
+    // An old native callback can arrive after hiding and reopening on the same tab.
+    host.target = .none
+    #expect(!dispatch(HistoryScrollEvent(dx: 8)))
+    let interrupted = try #require(host.updates.last)
+    swipe.reset()
+    #expect(!dispatch(HistoryScrollEvent(dx: 8)))
+    #expect(interrupted(1, .ended, true))
+    #expect(host.navigations == [true])
+    let reopened = try #require(host.updates.last)
+    #expect(reopened(1, .ended, true))
+    #expect(host.navigations == [true, false])
+}
+
+@Test func trackpadScrollSwipeCommitsImmediatelySuppressesMomentumAndHandlesSubtleStarts() throws {
+    let app = NSApplication.shared
+    let windows = Set(app.windows.map(ObjectIdentifier.init))
+    let appearance = app.appearance
+    defer { app.appearance = appearance }
+    let suite = "local.notchfinder.panel-swipe-speed-tests.\(UUID())"
+    let defaults = try #require(UserDefaults(suiteName: suite))
+    defer { defaults.removePersistentDomain(forName: suite) }
+
+    let root = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+    defer { try? FileManager.default.removeItem(at: root) }
+    let first = root.appendingPathComponent("First", isDirectory: true).standardizedFileURL
+    let previous = root.appendingPathComponent("Previous", isDirectory: true).standardizedFileURL
+    let next = root.appendingPathComponent("Next", isDirectory: true).standardizedFileURL
+    for folder in [first, previous, next] {
+        try FileManager.default.createDirectory(at: folder, withIntermediateDirectories: true)
+    }
+
+    let settings = NotchSettings(defaults: defaults)
+    settings.hoverEnabled = false
+    settings.autoHide = false
+    settings.animation = .off
+    settings.startupFolder = .custom
+    settings.customFolder = first.path
+    let board = NSPasteboard.withUniqueName()
+    defer { board.releaseGlobally() }
+    let clipboard = ClipboardHistory(pasteboard: board, defaults: defaults, storageURL: root.appending(path: "history.plist"))
+    let controller = NotchController(settings: settings, shortcuts: PanelShortcuts(defaults: defaults), clipboardHistory: clipboard)
+    controller.start()
+    controller.showPanel(focus: true)
+    let panel = try #require(app.windows.compactMap { $0 as? NotchPanel }.first {
+        !windows.contains(ObjectIdentifier($0)) && $0.title == "Notch Finder" && $0.isVisible
+    })
+    defer {
+        controller.prepareToShowPreferences()
+        controller.stop()
+        panel.orderOut(nil)
+    }
+
+    controller.tabs.navigate(to: previous)
+    controller.tabs.navigate(to: next)
+    try #require(controller.browser.directory == next)
+
+    let swipingEnabled = NSEvent.isSwipeTrackingFromScrollEventsEnabled
+    let listPoint = NSPoint(x: panel.frame.width * 0.65, y: panel.frame.height * 0.5)
+
+    // 1. Committed swipe navigates on phase == .ended (before isComplete), and a second swipe starts immediately.
+    let swipe1 = HistoryScrollEvent(dx: 20, window: panel, location: listPoint, steps: [
+        (0.3, .ended, false),
+        (0.7, [], false),
+        (1.0, [], true)
+    ])
+    panel.sendEvent(swipe1)
+    #expect(controller.browser.directory == (swipingEnabled ? previous : next))
+    if swipingEnabled {
+        #expect(swipe1.deliveredSteps == 1)
+        #expect(swipe1.didStop)
+    }
+
+    // Leftover momentum from swipe1 does not navigate, while a new physical touch immediately clears suppression.
+    let momentumChanged = HistoryScrollEvent(dx: 18, phase: [], momentumPhase: .changed, window: panel, location: listPoint)
+    panel.sendEvent(momentumChanged)
+    #expect(!momentumChanged.trackedSwipe)
+    #expect(controller.browser.directory == (swipingEnabled ? previous : next))
+
+    let swipe2 = HistoryScrollEvent(dx: 20, window: panel, location: listPoint, steps: [
+        (0.3, .ended, false),
+        (0.7, [], false),
+        (1.0, [], true)
+    ])
+    panel.sendEvent(swipe2)
+    #expect(controller.browser.directory == (swipingEnabled ? first : next))
+    if swipingEnabled {
+        #expect(swipe2.deliveredSteps == 1)
+        #expect(swipe2.didStop)
+    }
+
+    // Momentum end clears cleanly and discrete wheel events pass through without navigating.
+    let momentumEnded = HistoryScrollEvent(dx: 0, phase: [], momentumPhase: .ended, window: panel, location: listPoint)
+    panel.sendEvent(momentumEnded)
+    #expect(!momentumEnded.trackedSwipe)
+    let discreteWheel = HistoryScrollEvent(dx: 20, phase: [], momentumPhase: [], window: panel, location: listPoint)
+    panel.sendEvent(discreteWheel)
+    #expect(!discreteWheel.trackedSwipe)
+
+    // 2. Gentle / slightly diagonal starts accumulate across mayBegin -> began -> changed.
+    controller.tabs.goForward()
+    controller.tabs.goForward()
+    try #require(controller.browser.directory == next)
+    let mayBegin = HistoryScrollEvent(dx: 0, dy: 0, phase: .mayBegin, window: panel, location: listPoint)
+    let gentleBegan = HistoryScrollEvent(dx: 1, dy: -2, phase: .began, window: panel, location: listPoint)
+    let followChanged = HistoryScrollEvent(dx: 15, dy: 0, phase: .changed, window: panel, location: listPoint, steps: [
+        (0.35, .ended, false),
+        (1.0, [], true)
+    ])
+    panel.sendEvent(mayBegin)
+    panel.sendEvent(gentleBegan)
+    panel.sendEvent(followChanged)
+    #expect(!mayBegin.trackedSwipe && !gentleBegan.trackedSwipe)
+    #expect(followChanged.trackedSwipe == swipingEnabled)
+    #expect(controller.browser.directory == (swipingEnabled ? previous : next))
+    if swipingEnabled {
+        #expect(followChanged.deliveredSteps == 1)
+        #expect(followChanged.didStop)
+    }
+
+    // 3. Gradual vertical scroll that drifts horizontally locks to vertical and does not trigger navigation.
+    let verticalBegan = HistoryScrollEvent(dx: 0, dy: 3, phase: .began, window: panel, location: listPoint)
+    let verticalLocked = HistoryScrollEvent(dx: 0, dy: 4, phase: .changed, window: panel, location: listPoint)
+    let horizontalDrift = HistoryScrollEvent(dx: 20, dy: 0, phase: .changed, window: panel, location: listPoint)
+    let verticalEnded = HistoryScrollEvent(dx: 0, dy: 0, phase: .ended, window: panel, location: listPoint)
+    for event in [verticalBegan, verticalLocked, horizontalDrift, verticalEnded] {
+        panel.sendEvent(event)
+        #expect(!event.trackedSwipe)
+    }
+    #expect(controller.browser.directory == (swipingEnabled ? previous : next))
+
+    // 4. Scroll views absorbing .began and forwarding .changed directly to scrollWheel(with:) still navigate.
+    let forwardedChanged = HistoryScrollEvent(dx: 20, phase: .changed, steps: [
+        (0.3, .ended, false),
+        (1.0, [], true)
+    ])
+    panel.scrollWheel(with: forwardedChanged)
+    #expect(forwardedChanged.trackedSwipe == swipingEnabled)
+    #expect(controller.browser.directory == (swipingEnabled ? first : next))
+}
+
+@Test func scrollSwipeRespectsHorizontalScrollViewEdgesAndSuppressesMomentum() async throws {
+    let app = NSApplication.shared
+    let windows = Set(app.windows.map(ObjectIdentifier.init))
+    let appearance = app.appearance
+    defer { app.appearance = appearance }
+    let suite = "local.notchfinder.panel-horizontal-edge-tests.\(UUID())"
+    let defaults = try #require(UserDefaults(suiteName: suite))
+    defer { defaults.removePersistentDomain(forName: suite) }
+
+    let root = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+    defer { try? FileManager.default.removeItem(at: root) }
+    let first = root.appendingPathComponent("First", isDirectory: true).standardizedFileURL
+    let previous = root.appendingPathComponent("Previous", isDirectory: true).standardizedFileURL
+    let next = root.appendingPathComponent("Next", isDirectory: true).standardizedFileURL
+    for folder in [first, previous, next] {
+        try FileManager.default.createDirectory(at: folder, withIntermediateDirectories: true)
+    }
+    let colA = previous.appendingPathComponent("ColA", isDirectory: true)
+    let colB = colA.appendingPathComponent("ColB", isDirectory: true)
+    let colC = colB.appendingPathComponent("ColC", isDirectory: true)
+    try FileManager.default.createDirectory(at: colC, withIntermediateDirectories: true)
+    try Data().write(to: colC.appendingPathComponent("Leaf.txt"))
+
+    let settings = NotchSettings(defaults: defaults)
+    settings.hoverEnabled = false
+    settings.autoHide = false
+    settings.animation = .off
+    settings.defaultDisplayMode = .columns
+    settings.startupFolder = .custom
+    settings.customFolder = first.path
+    let board = NSPasteboard.withUniqueName()
+    defer { board.releaseGlobally() }
+    let clipboard = ClipboardHistory(pasteboard: board, defaults: defaults, storageURL: root.appending(path: "history.plist"))
+    let controller = NotchController(settings: settings, shortcuts: PanelShortcuts(defaults: defaults), clipboardHistory: clipboard)
+    controller.start()
+    controller.showPanel(focus: true)
+    let panel = try #require(app.windows.compactMap { $0 as? NotchPanel }.first {
+        !windows.contains(ObjectIdentifier($0)) && $0.title == "Notch Finder" && $0.isVisible
+    })
+    defer {
+        controller.prepareToShowPreferences()
+        controller.stop()
+        panel.orderOut(nil)
+    }
+
+    controller.tabs.navigate(to: previous)
+    controller.tabs.navigate(to: next)
+    controller.tabs.goBack()
+    try #require(controller.browser.directory == previous)
+    try #require(controller.browser.displayMode == .columns)
+
+    let browser = controller.browser
+    func findHorizontalScrollView(in view: NSView?) -> NSScrollView? {
+        guard let view else { return nil }
+        if let scrollView = view as? NSScrollView,
+           let documentView = scrollView.documentView,
+           scrollView.documentVisibleRect.width > 0,
+           documentView.bounds.width > scrollView.documentVisibleRect.width + 20 {
+            return scrollView
+        }
+        for subview in view.subviews {
+            if let match = findHorizontalScrollView(in: subview) { return match }
+        }
+        return nil
+    }
+
+    func prepareColumnScrollView() async throws -> (scrollView: NSScrollView, minX: CGFloat, maxX: CGFloat, center: NSPoint) {
+        try await waitUntil { browser.entries.contains { $0.url.lastPathComponent == "ColA" } }
+        let colAID = try #require(browser.entries.first { $0.url.lastPathComponent == "ColA" }).id
+        browser.selectColumnItems([colAID], in: nil)
+        try await waitUntil { browser.listing.entries(in: colAID).contains { $0.url.lastPathComponent == "ColB" } }
+        let colBID = try #require(browser.listing.entries(in: colAID).first { $0.url.lastPathComponent == "ColB" }).id
+        browser.selectColumnItems([colBID], in: colAID)
+        try await waitUntil { browser.listing.entries(in: colBID).contains { $0.url.lastPathComponent == "ColC" } }
+        let colCID = try #require(browser.listing.entries(in: colBID).first { $0.url.lastPathComponent == "ColC" }).id
+        browser.selectColumnItems([colCID], in: colBID)
+        try await waitUntil { browser.listing.entries(in: colCID).contains { $0.url.lastPathComponent == "Leaf.txt" } }
+        try await waitUntil { findHorizontalScrollView(in: panel.contentView) != nil }
+
+        let scrollView = try #require(findHorizontalScrollView(in: panel.contentView))
+        let documentBounds = try #require(scrollView.documentView?.bounds)
+        let insets = scrollView.contentInsets
+        let minX = documentBounds.minX - insets.left
+        let maxX = documentBounds.maxX + insets.right - scrollView.documentVisibleRect.width
+        try #require(maxX - minX > 20)
+        let center = scrollView.convert(NSPoint(x: scrollView.bounds.midX, y: scrollView.bounds.midY), to: nil)
+        return (scrollView, minX, maxX, center)
+    }
+
+    let initial = try await prepareColumnScrollView()
+    let swipingEnabled = NSEvent.isSwipeTrackingFromScrollEventsEnabled
+
+    // In the middle of horizontal content, neither Back nor Forward starts swipe tracking.
+    initial.scrollView.contentView.scroll(to: NSPoint(x: (initial.minX + initial.maxX) / 2, y: initial.scrollView.documentVisibleRect.minY))
+    initial.scrollView.reflectScrolledClipView(initial.scrollView.contentView)
+    let midBack = HistoryScrollEvent(dx: 20, window: panel, location: initial.center)
+    panel.sendEvent(midBack)
+    #expect(!midBack.trackedSwipe)
+    #expect(controller.browser.directory == previous)
+    let midForward = HistoryScrollEvent(dx: -20, window: panel, location: initial.center)
+    panel.sendEvent(midForward)
+    #expect(!midForward.trackedSwipe)
+    #expect(controller.browser.directory == previous)
+
+    // At the left edge, Forward still scrolls content right, whereas Back navigates to first.
+    initial.scrollView.contentView.scroll(to: NSPoint(x: initial.minX, y: initial.scrollView.documentVisibleRect.minY))
+    initial.scrollView.reflectScrolledClipView(initial.scrollView.contentView)
+    let leftForward = HistoryScrollEvent(dx: -20, window: panel, location: initial.center)
+    panel.sendEvent(leftForward)
+    #expect(!leftForward.trackedSwipe)
+    #expect(controller.browser.directory == previous)
+
+    let leftBack = HistoryScrollEvent(dx: 20, window: panel, location: initial.center, steps: [
+        (0.3, .ended, false),
+        (1.0, [], true)
+    ])
+    panel.sendEvent(leftBack)
+    #expect(leftBack.trackedSwipe == swipingEnabled)
+    #expect(controller.browser.directory == (swipingEnabled ? first : previous))
+
+    // Leftover horizontal momentum right after a committed swipe is consumed before reaching subviews.
+    let leftoverMomentum = HistoryScrollEvent(dx: -25, phase: [], momentumPhase: .changed, window: panel, location: initial.center)
+    panel.sendEvent(leftoverMomentum)
+    #expect(!leftoverMomentum.trackedSwipe)
+    #expect(abs(initial.scrollView.documentVisibleRect.origin.x - initial.minX) <= 1 || !swipingEnabled)
+
+    if swipingEnabled {
+        controller.tabs.goForward()
+        try #require(controller.browser.directory == previous)
+        let reloaded = try await prepareColumnScrollView()
+
+        // At the right edge, Back still scrolls content left, whereas Forward navigates to next.
+        reloaded.scrollView.contentView.scroll(to: NSPoint(x: reloaded.maxX, y: reloaded.scrollView.documentVisibleRect.minY))
+        reloaded.scrollView.reflectScrolledClipView(reloaded.scrollView.contentView)
+        let rightBack = HistoryScrollEvent(dx: 20, window: panel, location: reloaded.center)
+        panel.sendEvent(rightBack)
+        #expect(!rightBack.trackedSwipe)
+        #expect(controller.browser.directory == previous)
+
+        let rightForward = HistoryScrollEvent(dx: -20, window: panel, location: reloaded.center, steps: [
+            (-0.3, .ended, false),
+            (-1.0, [], true)
+        ])
+        panel.sendEvent(rightForward)
+        #expect(rightForward.trackedSwipe)
+        #expect(controller.browser.directory == next)
+    }
+}
+
+private func waitUntil(sourceLocation: SourceLocation = #_sourceLocation, _ condition: () -> Bool) async throws {
+    let deadline = ContinuousClock.now + .seconds(4)
+    while !condition() && ContinuousClock.now < deadline {
+        try await Task.sleep(for: .milliseconds(20))
+    }
+    try #require(condition(), sourceLocation: sourceLocation)
 }
 }
 
@@ -573,17 +917,48 @@ private final class WindowBoundOtherMouseEvent: NSEvent {
     override var locationInWindow: NSPoint { localPoint }
 }
 
+@MainActor
+private final class TestHistorySwipeHost: HistorySwipeHost {
+    var tab = UUID()
+    var target: PanelHistorySwipe.HorizontalScrollTarget = .none
+    var scrollCancellations = 0
+    var navigations: [Bool] = []
+    var updates: [(CGFloat, NSEvent.Phase, Bool) -> Bool] = []
+    var swipeNavigation: PanelHistorySwipe.Navigation? {
+        .init(tab: tab, destination: .recentItems, clipboard: false, canGoBack: true, canGoForward: true)
+    }
+    func horizontalScrollTarget(at point: NSPoint, forward: Bool) -> PanelHistorySwipe.HorizontalScrollTarget { target }
+    func cancelPendingScroll(matching event: NSEvent) { scrollCancellations += 1 }
+    func trackHistorySwipe(_ event: NSEvent, navigation: PanelHistorySwipe.Navigation,
+                           update: @escaping (CGFloat, NSEvent.Phase, Bool) -> Bool) { updates.append(update) }
+    func navigateBySwipe(forward: Bool) { navigations.append(forward) }
+}
+
 private final class HistoryScrollEvent: NSEvent {
     private let dx: CGFloat
     private let dy: CGFloat
     private let scrollPhase: NSEvent.Phase
+    private let scrollMomentumPhase: NSEvent.Phase
+    private let boundWindow: NSWindow?
+    private let boundWindowNumber: Int
+    private let localPoint: NSPoint
     private let steps: [(amount: CGFloat, phase: NSEvent.Phase, complete: Bool)]
+    private(set) var deliveredSteps = 0
+    private(set) var didStop = false
+    private(set) var trackedSwipe = false
 
-    init(dx: CGFloat, dy: CGFloat = 0, phase: NSEvent.Phase = .began, outcome: NSEvent.Phase = .ended,
+    @MainActor
+    init(dx: CGFloat, dy: CGFloat = 0, phase: NSEvent.Phase = .began,
+         momentumPhase: NSEvent.Phase = [], outcome: NSEvent.Phase = .ended,
+         window: NSWindow? = nil, location: NSPoint = .zero,
          steps: [(amount: CGFloat, phase: NSEvent.Phase, complete: Bool)]? = nil) {
         self.dx = dx
         self.dy = dy
         self.scrollPhase = phase
+        self.scrollMomentumPhase = momentumPhase
+        self.boundWindow = window
+        self.boundWindowNumber = window?.windowNumber ?? 0
+        self.localPoint = location
         self.steps = steps ?? [(dx.sign == .minus ? -1 : 1, outcome, true)]
         super.init()
     }
@@ -592,20 +967,27 @@ private final class HistoryScrollEvent: NSEvent {
     required init?(coder: NSCoder) { nil }
 
     override var type: NSEvent.EventType { .scrollWheel }
+    override var window: NSWindow? { boundWindow }
+    override var windowNumber: Int { boundWindowNumber }
+    override var locationInWindow: NSPoint { localPoint }
+    override var cgEvent: CGEvent? { nil }
     override var hasPreciseScrollingDeltas: Bool { true }
     override var scrollingDeltaX: CGFloat { dx }
     override var scrollingDeltaY: CGFloat { dy }
     override var phase: NSEvent.Phase { scrollPhase }
-    override var momentumPhase: NSEvent.Phase { [] }
+    override var momentumPhase: NSEvent.Phase { scrollMomentumPhase }
 
     override func trackSwipeEvent(
         options: NSEvent.SwipeTrackingOptions, dampenAmountThresholdMin: CGFloat, max: CGFloat,
         usingHandler handler: @escaping (CGFloat, NSEvent.Phase, Bool, UnsafeMutablePointer<ObjCBool>) -> Void
     ) {
+        trackedSwipe = true
         var stop: ObjCBool = false
         for step in steps where !stop.boolValue {
+            deliveredSteps += 1
             handler(step.amount, step.phase, step.complete, &stop)
         }
+        didStop = stop.boolValue
     }
 }
 

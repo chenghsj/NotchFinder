@@ -45,8 +45,7 @@ final class NotchPanel: NSPanel, FilePreviewWindows, @preconcurrency QLPreviewPa
     private var doubleClick = PanelDoubleClickTracker()
     private var historyEventMonitor: Any?
     private var globalHistoryMonitor: Any?
-    private var awaitingSwipeDirection = false
-    private var isTrackingSwipe = false
+    private lazy var historySwipe = PanelHistorySwipe(host: self)
     private var previewEventMonitor: Any?
     private var forwardingPreviewClick = false
     private var nativeCloseButtonAction: (button: NSButton, target: AnyObject?, action: Selector?)?
@@ -105,8 +104,7 @@ final class NotchPanel: NSPanel, FilePreviewWindows, @preconcurrency QLPreviewPa
         if let globalHistoryMonitor { NSEvent.removeMonitor(globalHistoryMonitor) }
         historyEventMonitor = nil
         globalHistoryMonitor = nil
-        awaitingSwipeDirection = false
-        isTrackingSwipe = false
+        historySwipe.reset()
         doubleClick.reset()
         super.orderOut(sender)
     }
@@ -164,50 +162,11 @@ final class NotchPanel: NSPanel, FilePreviewWindows, @preconcurrency QLPreviewPa
     }
 
     override func wantsScrollEventsForSwipeTracking(on axis: NSEvent.GestureAxis) -> Bool {
-        let browser = tabs.active.browser
-        return axis == .horizontal && attachedSheet == nil && NSEvent.isSwipeTrackingFromScrollEventsEnabled
-            && (tabs.showsClipboard || browser.canGoBack || browser.canGoForward)
+        axis == .horizontal && swipeNavigation != nil
     }
 
     override func scrollWheel(with event: NSEvent) {
-        // Scroll views forward horizontal gestures here when they start at the content edge.
-        let beginsSwipe = event.phase == .began || (awaitingSwipeDirection && event.phase == .changed)
-        let dx = event.scrollingDeltaX
-        let dy = event.scrollingDeltaY
-        awaitingSwipeDirection = beginsSwipe && dx == 0 && dy == 0
-        let forward = dx < 0
-        let tab = tabs.active
-        let clipboard = tabs.showsClipboard
-        let canGoBack = clipboard || tab.browser.canGoBack
-        let canGoForward = !clipboard && tab.browser.canGoForward
-        guard !isTrackingSwipe, beginsSwipe, event.hasPreciseScrollingDeltas, event.momentumPhase.isEmpty,
-              abs(dx) > abs(dy), wantsScrollEventsForSwipeTracking(on: .horizontal),
-              forward ? canGoForward : canGoBack else {
-            super.scrollWheel(with: event)
-            return
-        }
-        let destination = tab.browser.destination
-        isTrackingSwipe = true
-        event.trackSwipeEvent(options: .lockDirection, dampenAmountThresholdMin: canGoForward ? -1 : 0,
-                              max: canGoBack ? 1 : 0) { [weak self] gestureAmount, phase, isComplete, stop in
-            guard let self else {
-                stop.pointee = true
-                return
-            }
-            guard phase != .cancelled, isVisible, attachedSheet == nil, tabs.active.id == tab.id,
-                  tab.browser.destination == destination, tabs.showsClipboard == clipboard else {
-                isTrackingSwipe = false
-                stop.pointee = true
-                return
-            }
-            if isComplete {
-                isTrackingSwipe = false
-                if abs(gestureAmount) >= 0.5 {
-                    _ = onNavigateHistory?(gestureAmount < 0)
-                }
-                stop.pointee = true
-            }
-        }
+        if !historySwipe.handleResponderEvent(event) { super.scrollWheel(with: event) }
     }
 
     private func handleHistoryEvent(_ event: NSEvent) -> Bool {
@@ -445,6 +404,10 @@ final class NotchPanel: NSPanel, FilePreviewWindows, @preconcurrency QLPreviewPa
             Self.dispatchingPanel = previousPanel
             dispatchingEvent = previousEvent
         }
+        if event.type == .scrollWheel {
+            historySwipe.dispatch(event) { super.sendEvent(event) }
+            return
+        }
         if event.type == .keyDown, keyAction?(event, isEditingText) == true { return }
         if event.type == .leftMouseDown || event.type == .rightMouseDown || event.type == .otherMouseDown {
             onMouseDown?()
@@ -622,5 +585,76 @@ final class NotchPanel: NSPanel, FilePreviewWindows, @preconcurrency QLPreviewPa
 
     override func cancelOperation(_ sender: Any?) {
         onDismiss?()
+    }
+}
+
+extension NotchPanel: HistorySwipeHost {
+    var swipeNavigation: PanelHistorySwipe.Navigation? {
+        guard isVisible, !ignoresMouseEvents, attachedSheet == nil, NSEvent.isSwipeTrackingFromScrollEventsEnabled else { return nil }
+        let tab = tabs.active
+        let clipboard = tabs.showsClipboard
+        let back = clipboard || tab.browser.canGoBack
+        let forward = !clipboard && tab.browser.canGoForward
+        guard back || forward else { return nil }
+        return .init(tab: tab.id, destination: tab.browser.destination, clipboard: clipboard,
+                     canGoBack: back, canGoForward: forward)
+    }
+
+    func navigateBySwipe(forward: Bool) {
+        onMouseDown?()
+        _ = onNavigateHistory?(forward)
+    }
+
+    func trackHistorySwipe(_ event: NSEvent, navigation: PanelHistorySwipe.Navigation,
+                           update: @escaping (CGFloat, NSEvent.Phase, Bool) -> Bool) {
+        event.trackSwipeEvent(options: [.lockDirection, .clampGestureAmount],
+                              dampenAmountThresholdMin: navigation.canGoForward ? -1 : 0,
+                              max: navigation.canGoBack ? 1 : 0) { amount, phase, complete, stop in
+            stop.pointee = ObjCBool(update(amount, phase, complete))
+        }
+    }
+
+    func horizontalScrollTarget(at point: NSPoint, forward: Bool) -> PanelHistorySwipe.HorizontalScrollTarget {
+        guard let contentView else { return .none }
+        let location = contentView.superview?.convert(point, from: nil) ?? point
+        var current = contentView.hitTest(location)
+        while let view = current {
+            if let scrollView = view as? NSScrollView,
+               canScrollHorizontally(scrollView, forward: forward) {
+                return .scrollable
+            }
+            if view is QLPreviewView {
+                return .deferred
+            }
+            current = view.superview
+        }
+        return .none
+    }
+
+    private func canScrollHorizontally(_ scrollView: NSScrollView, forward: Bool) -> Bool {
+        guard let documentView = scrollView.documentView else { return false }
+        let visible = scrollView.documentVisibleRect
+        guard visible.width > 0 else { return false }
+        let document = documentView.bounds
+        let insets = scrollView.contentInsets
+        let minX = document.minX - insets.left
+        let maxX = document.maxX + insets.right
+        guard maxX - minX > visible.width + 1 else { return false }
+        return forward ? visible.maxX < maxX - 1 : visible.minX > minX + 1
+    }
+
+    func cancelPendingScroll(matching event: NSEvent) {
+        // Closing an open scroll transaction avoids stalling subsequent vertical scrolls in SwiftUI scroll views.
+        guard let source = event.cgEvent?.copy() else { return }
+        source.setIntegerValueField(.scrollWheelEventIsContinuous, value: 1)
+        source.setDoubleValueField(.scrollWheelEventPointDeltaAxis1, value: 0)
+        source.setDoubleValueField(.scrollWheelEventPointDeltaAxis2, value: 0)
+        source.setDoubleValueField(.scrollWheelEventFixedPtDeltaAxis1, value: 0)
+        source.setDoubleValueField(.scrollWheelEventFixedPtDeltaAxis2, value: 0)
+        source.setIntegerValueField(.scrollWheelEventScrollPhase, value: Int64(CGScrollPhase.cancelled.rawValue))
+        source.setIntegerValueField(.scrollWheelEventMomentumPhase, value: 0)
+        if let cancelled = NSEvent(cgEvent: source) {
+            super.sendEvent(cancelled)
+        }
     }
 }

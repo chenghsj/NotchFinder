@@ -1,2 +1,1 @@
 "NSAppBundlesUsageDescription" = "Notch Finder needs permission to delete apps when you empty the Trash.";
-"NSAppleEventsUsageDescription" = "Notch Finder needs permission to ask Finder to empty protected items in the Trash.";
