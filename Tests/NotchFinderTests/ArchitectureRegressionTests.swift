@@ -2213,6 +2213,18 @@ struct ArchitectureRegressionTests {
             ))
         }
 
+        func dispatchMouseEvent(_ event: NSEvent) {
+            // AppKit can stop the current run loop when it reposts a synthetic mouse-down.
+            // Dispatch inside a nested loop so SwiftPM continues running the remaining tests.
+            let mode = CFRunLoopMode("NotchFinderTestMouseEvent" as CFString)
+            CFRunLoopPerformBlock(CFRunLoopGetCurrent(), mode.rawValue) {
+                panel.sendEvent(event)
+                CFRunLoopStop(CFRunLoopGetCurrent())
+            }
+            let result = CFRunLoopRunInMode(mode, 2, false)
+            #expect(result == .stopped)
+        }
+
         func postDoubleClick(at point: NSPoint, jitter1: CGFloat = 0, jitter2: CGFloat = 0,
                              modifiers: NSEvent.ModifierFlags = [], betweenClicks: (() -> Void)? = nil) throws {
             let t0 = ProcessInfo.processInfo.systemUptime
@@ -2224,10 +2236,10 @@ struct ArchitectureRegressionTests {
                 trackedQueue.append(try makeMouseEvent(.leftMouseDragged, at: p1End, timestamp: t0 + 0.008, clickCount: 1, modifiers: modifiers))
             }
             trackedQueue.append(up1)
-            panel.sendEvent(down1)
+            dispatchMouseEvent(down1)
             let remaining = trackedQueue
             trackedQueue.removeAll()
-            for queued in remaining { panel.sendEvent(queued) }
+            for queued in remaining { dispatchMouseEvent(queued) }
 
             betweenClicks?()
 
@@ -2236,11 +2248,9 @@ struct ArchitectureRegressionTests {
             let down2 = try makeMouseEvent(.leftMouseDown, at: p1End, timestamp: t1, clickCount: 2, modifiers: modifiers)
             let up2 = try makeMouseEvent(.leftMouseUp, at: p2End, timestamp: t1 + 0.015, clickCount: 2, modifiers: modifiers)
             trackedQueue.removeAll()
-            panel.sendEvent(down2)
-            if jitter2 != 0 {
-                panel.sendEvent(try makeMouseEvent(.leftMouseDragged, at: p2End, timestamp: t1 + 0.008, clickCount: 2, modifiers: modifiers))
-            }
-            panel.sendEvent(up2)
+            dispatchMouseEvent(down2)
+            // The release position exercises second-click jitter without starting a system drag.
+            dispatchMouseEvent(up2)
         }
 
         let contentView = try #require(panel.contentView)

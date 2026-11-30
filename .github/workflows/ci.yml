@@ -26,7 +26,10 @@ jobs:
 
       - name: Run Swift tests
         timeout-minutes: 10
-        run: /usr/bin/script -q /dev/null swift test
+        run: |
+          /usr/bin/script -q /dev/null swift test --xunit-output "$RUNNER_TEMP/results.xml"
+          # SwiftPM can exit successfully if AppKit stops its run loop mid-test.
+          /usr/bin/xmllint --xpath '/testsuites/testsuite[@tests > 0]/@tests' "$RUNNER_TEMP/results-swift-testing.xml"
 
       - name: Build app bundle
         env:
