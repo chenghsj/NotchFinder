@@ -18,6 +18,12 @@ enum NotchFinderApp {
 
 @MainActor
 final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuItemValidation {
+    enum StartupWindow {
+        case panel, preferences
+    }
+
+    // A non-nil request is presented once the permission check and controller startup finish.
+    private(set) var pendingStartupWindow: StartupWindow? = .panel
     private let settings = NotchSettings()
     private let shortcuts = PanelShortcuts()
     private lazy var controller = NotchController(settings: settings, shortcuts: shortcuts)
@@ -44,21 +50,25 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuItemValidation {
         dockIconVisibility = DockIconVisibility(
             settings: settings,
             application: NSApp,
-            isPreferencesVisible: { [weak self] in self?.preferences.isVisible == true }
+            isPreferencesVisible: { [weak self] in
+                guard let self, pendingStartupWindow == nil else { return false }
+                return preferences.isVisible
+            }
         )
 
         let opensPreferences = ProcessInfo.processInfo.arguments.contains("--settings")
+        if opensPreferences { pendingStartupWindow = .preferences }
         let opensFolder = !opensPreferences && !settings.opensClipboardAtStartup && settings.startSearch == nil
         let startupDirectory = opensFolder ? (settings.startDirectory ?? FileManager.default.homeDirectoryForCurrentUser) : nil
         Task { [weak self] in
             let needsPermission = await Task.detached(priority: .userInitiated) {
                 FileAccess.needsStartupPermission(for: startupDirectory)
             }.value
-            self?.finishLaunching(needsPermission: needsPermission, opensPreferences: opensPreferences)
+            self?.finishLaunching(needsPermission: needsPermission)
         }
     }
 
-    private func finishLaunching(needsPermission: Bool, opensPreferences: Bool) {
+    private func finishLaunching(needsPermission: Bool) {
         let opensFileAccessSettings = needsPermission && FileAccess.confirmRequest()
         if opensFileAccessSettings { FileAccess.openSystemSettings() }
 
@@ -92,9 +102,13 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuItemValidation {
         updatePreferencesKey(shortcuts[.settings])
 
         controller.start()
-        if !opensFileAccessSettings {
-            if opensPreferences { openPreferences() }
-            else { controller.showPanel() }
+        let requestedWindow = pendingStartupWindow
+        pendingStartupWindow = nil
+        if !opensFileAccessSettings, let requestedWindow {
+            switch requestedWindow {
+            case .panel: controller.showPanel()
+            case .preferences: openPreferences()
+            }
         }
 
         settings.updatePreferencesDidChange = { [weak self] in self?.updates.restart() }
@@ -102,12 +116,15 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuItemValidation {
     }
 
     func applicationShouldHandleReopen(_ sender: NSApplication, hasVisibleWindows flag: Bool) -> Bool {
+        // Startup already owes the user a window. Coalesce additional opens with that request.
+        guard pendingStartupWindow == nil else { return false }
         if preferences.isVisible { openPreferences() }
         else { controller.showPanel() }
         return false
     }
 
     func applicationShouldTerminate(_ sender: NSApplication) -> NSApplication.TerminateReply {
+        guard pendingStartupWindow == nil else { return .terminateNow }
         func replyWhenReady() {
             let decision = applicationShouldTerminate(sender)
             if decision == .terminateNow {
@@ -128,6 +145,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuItemValidation {
     }
 
     func applicationWillTerminate(_ notification: Notification) {
+        guard pendingStartupWindow == nil else { return }
         updates.stop()
         controller.stop()
         controller.clipboardHistory.finishSaving()
@@ -215,6 +233,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuItemValidation {
 
     func validateMenuItem(_ menuItem: NSMenuItem) -> Bool {
         guard menuItem.action == #selector(checkForUpdates) else { return true }
+        guard pendingStartupWindow == nil else { return false }
         menuItem.title = updates.manualCheckTitle
         return !updates.manualCheckUnavailable
     }
@@ -231,7 +250,11 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuItemValidation {
         statusMenu.popUp(positioning: nil, at: NSPoint(x: button.bounds.minX, y: bottom), in: button)
     }
 
-    @objc private func openPreferences() {
+    @objc func openPreferences() {
+        if pendingStartupWindow != nil {
+            pendingStartupWindow = .preferences
+            return
+        }
         preferences.show()
     }
 
@@ -241,7 +264,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuItemValidation {
 
     @objc private func showAbout() {
         settings.preferencesPage = .about
-        preferences.show()
+        openPreferences()
     }
 
     @objc private func showPanel() {

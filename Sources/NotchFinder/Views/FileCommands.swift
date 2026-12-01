@@ -9,7 +9,7 @@ struct FileCommands: View {
         if !items.isEmpty {
             if !browser.showsTrash {
                 Button(L10n.text("開啟")) { browser.openItems(items) }
-                openWithMenu
+                OpenWithMenu(browser: browser, items: items).id(items)
                 if items.count == 1, let item = items.first, DiskImageInstall.canInstall(item) {
                     Button(L10n.text("安裝到「應用程式」")) {
                         browser.installSelectedApplication(item, cleanupInstaller: cleanupInstaller)
@@ -71,28 +71,6 @@ struct FileCommands: View {
         }
     }
 
-    @ViewBuilder
-    private var openWithMenu: some View {
-        let apps = browser.compatibleApplications(for: items)
-        Menu(L10n.text("開啟檔案的應用程式")) {
-            if let defaultApp = apps.first(where: \.isDefault) {
-                Button(L10n.text("%@（預設）", defaultApp.name)) {
-                    browser.openItems(items, with: defaultApp.url)
-                }
-                if apps.count > 1 { Divider() }
-            }
-            ForEach(apps.filter { !$0.isDefault }) { app in
-                Button(app.name) {
-                    browser.openItems(items, with: app.url)
-                }
-            }
-            if !apps.isEmpty { Divider() }
-            Button(L10n.text("其他…")) {
-                browser.chooseApplicationToOpen(items)
-            }
-        }
-    }
-
     private var tagsMenu: some View {
         let targets = browser.urls(for: items)
         let tags = browser.availableTags(for: targets)
@@ -111,6 +89,37 @@ struct FileCommands: View {
             }
         }
         .disabled(browser.isUpdatingFiles)
+    }
+}
+
+private struct OpenWithMenu: View {
+    let browser: FileBrowser
+    let items: Set<URL>
+    @State private var apps: [FileBrowser.CompatibleApplication]?
+    @State private var lookup: Task<Void, Never>?
+
+    var body: some View {
+        Menu(L10n.text("開啟檔案的應用程式")) {
+            if let apps {
+                if let defaultApp = apps.first(where: \.isDefault) {
+                    Button(L10n.text("%@（預設）", defaultApp.name)) {
+                        browser.openItems(items, with: defaultApp.url)
+                    }
+                    if apps.count > 1 { Divider() }
+                }
+                ForEach(apps.filter { !$0.isDefault }) { app in
+                    Button(app.name) { browser.openItems(items, with: app.url) }
+                }
+                if !apps.isEmpty { Divider() }
+            } else {
+                Text(L10n.text("載入中…"))
+            }
+            Button(L10n.text("其他…")) { browser.chooseApplicationToOpen(items) }
+                .onAppear {
+                    lookup = browser.loadCompatibleApplications(for: items) { apps = $0 }
+                }
+                .onDisappear { lookup?.cancel() }
+        }
     }
 }
 

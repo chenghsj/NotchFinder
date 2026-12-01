@@ -24,7 +24,7 @@ final class PreviewUpdater: NSObject, SPUUpdaterDelegate {
     var actionTitle: String {
         switch driver.phase {
         case nil: L10n.text("檢查更新…")
-        case .manual, .background: L10n.text("正在檢查更新…")
+        case .manual, .cancellingManualCheck, .background: L10n.text("正在檢查更新…")
         case .interactiveInstall, .automaticInstall: L10n.text("正在準備更新…")
         }
     }
@@ -68,9 +68,9 @@ final class PreviewUpdater: NSObject, SPUUpdaterDelegate {
 
 @MainActor
 @Observable
-private final class PreviewUpdateDriver: NSObject, SPUUserDriver {
+final class PreviewUpdateDriver: NSObject, SPUUserDriver {
     enum Phase {
-        case manual, background, interactiveInstall, automaticInstall
+        case manual, cancellingManualCheck, background, interactiveInstall, automaticInstall
     }
 
     var phase: Phase?
@@ -78,7 +78,6 @@ private final class PreviewUpdateDriver: NSObject, SPUUserDriver {
     private let lifecycle: AutomaticUpdateLifecycle
     private let schedule: UpdateSchedule
     private let progress = UpdateProgressWindow()
-    private var cancelledManualCheck = false
 
     private var installedVersion: String? {
         Bundle.main.object(forInfoDictionaryKey: "CFBundleShortVersionString") as? String
@@ -91,8 +90,7 @@ private final class PreviewUpdateDriver: NSObject, SPUUserDriver {
     }
 
     func finish(error: (any Error)?) -> UpdateCheckResult {
-        let result: UpdateCheckResult = cancelledManualCheck && error == nil ? .cancelled : .completed(error)
-        cancelledManualCheck = false
+        let result: UpdateCheckResult = phase == .cancellingManualCheck ? .cancelled : .completed(error)
         progress.close()
         phase = nil
         return result
@@ -100,8 +98,8 @@ private final class PreviewUpdateDriver: NSObject, SPUUserDriver {
 
     func showUpdateFound(with item: SUAppcastItem, state: SPUUserUpdateState,
                          reply: @escaping (SPUUserUpdateChoice) -> Void) {
-        // Sparkle may finish loading the feed before it processes the cancellation.
-        cancelledManualCheck = false
+        // Sparkle can deliver the feed before its queued cancellation runs.
+        if phase == .cancellingManualCheck { return reply(.dismiss) }
         if phase == .background {
             guard settings.checksForUpdates else { return reply(.dismiss) }
             if settings.installsUpdatesOnQuit {
@@ -165,9 +163,15 @@ private final class PreviewUpdateDriver: NSObject, SPUUserDriver {
     func showUserInitiatedUpdateCheck(cancellation: @escaping () -> Void) {
         NSApp.activate()
         progress.show(.checking) { [weak self] in
-            self?.cancelledManualCheck = true
-            cancellation()
+            self?.cancelManualCheck(cancellation)
         }
+    }
+
+    func cancelManualCheck(_ cancel: () -> Void) {
+        guard phase == .manual else { return }
+        phase = .cancellingManualCheck
+        progress.close()
+        cancel()
     }
     func showUpdateReleaseNotes(with downloadData: SPUDownloadData) {}
     func showUpdateReleaseNotesFailedToDownloadWithError(_ error: any Error) {}

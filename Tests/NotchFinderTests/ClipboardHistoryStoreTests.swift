@@ -175,6 +175,28 @@ struct ClipboardHistoryStoreTests {
         history.setPreviewVisible(false)
     }
 
+    @Test func oversizedCopyKeepsOlderEntriesThatFitBesideAPinnedItem() throws {
+        let fixture = try Fixture()
+        defer { fixture.cleanUp() }
+        let board = NSPasteboard.withUniqueName()
+        defer { board.releaseGlobally() }
+        let pinned = ClipboardHistory.Entry(
+            copiedAt: .now,
+            contents: .image(type: "public.png", data: Data(repeating: 0, count: ClipboardHistoryStore.maxPayloadBytes - 32)),
+            isPinned: true
+        )
+        let text = ClipboardHistory.Entry(copiedAt: .now, contents: .text("keep me"))
+        let store = ClipboardHistoryStore(url: fixture.archive)
+        try store.save([pinned, text])
+        let history = ClipboardHistory(pasteboard: board, defaults: fixture.defaults, storageURL: fixture.archive)
+        try #require(board.setString(String(repeating: "x", count: 33), forType: .string))
+        history.setRecording(true)
+        defer { history.setRecording(false) }
+        history.finishSaving()
+        #expect(history.entries.map(\.id) == [pinned.id, text.id])
+        #expect(try store.load().entries.map(\.id) == [pinned.id, text.id])
+    }
+
     private struct Fixture {
         let directory: URL
         let defaults: UserDefaults

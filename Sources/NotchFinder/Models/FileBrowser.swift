@@ -64,7 +64,7 @@ final class FileBrowser {
         let urls: [URL]
     }
 
-    struct CompatibleApplication: Identifiable, Equatable {
+    struct CompatibleApplication: Identifiable, Equatable, Sendable {
         let url: URL
         let name: String
         let isDefault: Bool
@@ -131,6 +131,7 @@ final class FileBrowser {
     }
     private var listingRevision: UInt64 = 0
     @ObservationIgnored private var cachedListing: (key: ListingCacheKey, value: FileListing)?
+    @ObservationIgnored var recentCompatibleApplications: (urls: [URL], expires: ContinuousClock.Instant, apps: [CompatibleApplication])?
     @ObservationIgnored private(set) var openGeneration: UInt64 = 0
 
     private var backHistory: [Destination] = []

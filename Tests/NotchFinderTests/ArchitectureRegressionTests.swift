@@ -500,6 +500,22 @@ struct ArchitectureRegressionTests {
         #expect(FileManager.default.fileExists(atPath: child.path) == copies)
     }
 
+    @Test func pastingAParentAndChildCopiesTheTreeOnceAndKeepsIndependentFiles() throws {
+        let fixture = try TestWorkspace()
+        defer { fixture.cleanUp() }
+        let parent = try fixture.createFolder("Parent")
+        let target = try fixture.createFolder("Destination")
+        let child = parent.appending(path: "Note.txt")
+        let sibling = fixture.directory.appending(path: "Note.txt")
+        try Data("nested".utf8).write(to: child)
+        try Data("top level".utf8).write(to: sibling)
+
+        let reversals = try LocalFileOperations.copy([child, parent, sibling], into: target)
+        #expect(reversals.count == 2)
+        #expect(try Data(contentsOf: target.appending(path: "Parent/Note.txt")) == Data("nested".utf8))
+        #expect(try Data(contentsOf: target.appending(path: "Note.txt")) == Data("top level".utf8))
+    }
+
     @Test func compressingMultipleItemsKeepsTheirNamesAndDoesNotOverwriteAnArchive() throws {
         let fixture = try TestWorkspace()
         defer { fixture.cleanUp() }
@@ -1512,6 +1528,34 @@ struct ArchitectureRegressionTests {
         #expect(browser.directory == FileManager.default.homeDirectoryForCurrentUser.standardizedFileURL)
         browser.goBack()
         #expect(browser.directory == otherDisk)
+    }
+
+    @Test @available(macOS 14.4, *)
+    func fileCommandsShowCopyWhileOpenWithLoadsAndReuseTheResult() async throws {
+        let fixture = try TestWorkspace()
+        defer { fixture.cleanUp() }
+        let file = fixture.directory.appending(path: "Note.txt")
+        try Data().write(to: file)
+        let browser = FileBrowser(initialDirectory: fixture.directory, settings: NotchSettings(defaults: fixture.defaults))
+        browser.reload()
+        try await waitUntil { !browser.isLoading }
+        let items = Set(browser.entries.map(\.id))
+        let menu = NSHostingMenu(rootView: FileCommands(browser: browser, items: items, cleanupInstaller: false))
+        let submenu = try #require(menu.item(withTitle: L10n.text("開啟檔案的應用程式"))?.submenu)
+        let loading = L10n.text("載入中…")
+        #expect(menu.item(withTitle: L10n.text("複製")) != nil)
+        #expect(submenu.item(withTitle: loading) != nil)
+        try await waitUntil { submenu.item(withTitle: loading) == nil }
+        #expect(submenu.item(withTitle: L10n.text("其他…")) != nil)
+
+        var cached: [FileBrowser.CompatibleApplication]?
+        let task = browser.loadCompatibleApplications(for: items) { cached = $0 }
+        #expect(task == nil)
+        let apps = try #require(cached)
+        for app in apps {
+            let title = app.isDefault ? L10n.text("%@（預設）", app.name) : app.name
+            #expect(submenu.item(withTitle: title) != nil)
+        }
     }
 
     @Test func listingSelectionUsesVisibleSortedRows() async throws {

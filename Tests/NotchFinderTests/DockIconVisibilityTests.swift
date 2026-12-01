@@ -6,6 +6,17 @@ import Testing
 @Suite(.serialized)
 @MainActor
 struct DockIconVisibilityTests {
+    @Test func reopenDuringStartupPreservesTheRequestedWindow() {
+        let app = NSApplication.shared
+        let delegate = AppDelegate()
+        #expect(!delegate.applicationShouldHandleReopen(app, hasVisibleWindows: false))
+        #expect(delegate.pendingStartupWindow == .panel)
+        delegate.openPreferences()
+        #expect(!delegate.applicationShouldHandleReopen(app, hasVisibleWindows: false))
+        #expect(delegate.pendingStartupWindow == .preferences)
+        #expect(delegate.applicationShouldTerminate(app) == .terminateNow)
+    }
+
     @Test func dockIconVisibilityDefersHidingUntilClosingOrLeavingPreferences() throws {
         let suiteName = "local.notchfinder.tests." + UUID().uuidString
         let defaults = try #require(UserDefaults(suiteName: suiteName))

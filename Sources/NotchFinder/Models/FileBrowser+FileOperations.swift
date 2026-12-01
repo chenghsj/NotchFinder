@@ -4,21 +4,39 @@ import UniformTypeIdentifiers
 extension FileBrowser {
     // MARK: - Open With
 
-    func compatibleApplications(for items: Set<URL>) -> [CompatibleApplication] {
-        guard !showsTrash else { return [] }
+    func loadCompatibleApplications(
+        for items: Set<URL>,
+        completion: @escaping @MainActor @Sendable ([CompatibleApplication]) -> Void
+    ) -> Task<Void, Never>? {
         let chosen = urls(for: items)
-        guard let first = chosen.first else { return [] }
-        var candidates = NSWorkspace.shared.urlsForApplications(toOpen: first).map(\.standardizedFileURL)
-        if chosen.count > 1 {
-            for item in chosen.dropFirst() {
-                let allowed = Set(NSWorkspace.shared.urlsForApplications(toOpen: item).map(\.standardizedFileURL))
-                candidates.removeAll { !allowed.contains($0) }
+        guard !showsTrash, let first = chosen.first else { completion([]); return nil }
+        if let cached = recentCompatibleApplications, cached.urls == chosen, .now < cached.expires {
+            completion(cached.apps)
+            return nil
+        }
+        return Task.detached(priority: .userInitiated) { [weak self] in
+            let apps = Self.lookupApplications(for: first, others: chosen.dropFirst())
+            guard !Task.isCancelled else { return }
+            // AppKit tracks a visible context menu in a nested run loop.
+            RunLoop.main.perform(inModes: [.common]) { [weak self] in
+                MainActor.assumeIsolated {
+                    self?.recentCompatibleApplications = (chosen, .now + .seconds(5), apps)
+                    completion(apps)
+                }
             }
         }
-        let firstDefault = NSWorkspace.shared.urlForApplication(toOpen: first)?.standardizedFileURL
-        let commonDefault = chosen.dropFirst().reduce(firstDefault) { partial, item in
-            guard let partial else { return nil }
-            return NSWorkspace.shared.urlForApplication(toOpen: item)?.standardizedFileURL == partial ? partial : nil
+    }
+
+    private nonisolated static func lookupApplications(for first: URL, others: ArraySlice<URL>) -> [CompatibleApplication] {
+        var candidates = NSWorkspace.shared.urlsForApplications(toOpen: first).map(\.standardizedFileURL)
+        var commonDefault = NSWorkspace.shared.urlForApplication(toOpen: first)?.standardizedFileURL
+        for item in others {
+            guard !Task.isCancelled, !candidates.isEmpty else { return [] }
+            let allowed = Set(NSWorkspace.shared.urlsForApplications(toOpen: item).map(\.standardizedFileURL))
+            candidates.removeAll { !allowed.contains($0) }
+            if let current = commonDefault, NSWorkspace.shared.urlForApplication(toOpen: item)?.standardizedFileURL != current {
+                commonDefault = nil
+            }
         }
         var seen: Set<URL> = []
         let unique = candidates.filter { seen.insert($0).inserted }

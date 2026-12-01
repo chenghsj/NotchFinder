@@ -1,4 +1,5 @@
 import Foundation
+import Sparkle
 import Testing
 @testable import NotchFinder
 
@@ -79,6 +80,46 @@ struct GitHubReleaseTests {
         updates.stop()
         updates.checkFinished(.cancelled)
         #expect(updates.nextCheckDeadline == nil)
+    }
+
+    @Test @MainActor func cancelledDriverDismissesLateResultsUntilSparkleFinishes() throws {
+        let domain = "NotchFinderTests.\(UUID().uuidString)"
+        let defaults = try #require(UserDefaults(suiteName: domain))
+        defer { defaults.removePersistentDomain(forName: domain) }
+        let driver = PreviewUpdateDriver(settings: NotchSettings(defaults: defaults),
+                                         lifecycle: AutomaticUpdateLifecycle { _ in },
+                                         schedule: UpdateSchedule(defaults: defaults))
+        driver.phase = .manual
+        var cancellations = 0
+        driver.cancelManualCheck { cancellations += 1 }
+        driver.cancelManualCheck { cancellations += 1 }
+        #expect(cancellations == 1)
+
+        let archive = NSKeyedArchiver(requiringSecureCoding: true)
+        archive.encode(SPUUserUpdateStage.notDownloaded.rawValue, forKey: "SPUUserUpdateStateStage")
+        archive.encode(true, forKey: "SPUUserUpdateStateUserInitiated")
+        let decoder = try NSKeyedUnarchiver(forReadingFrom: archive.encodedData)
+        let state = try #require(SPUUserUpdateState(coder: decoder))
+        var choices: [SPUUserUpdateChoice] = []
+        driver.showUpdateFound(with: .empty(), state: state) { choices.append($0) }
+        #expect(choices == [.dismiss])
+
+        var acknowledgements = 0
+        let lateError = URLError(.timedOut)
+        driver.showUpdateNotFoundWithError(lateError) { acknowledgements += 1 }
+        driver.showUpdaterError(lateError) { acknowledgements += 1 }
+        #expect(acknowledgements == 2)
+        guard case .cancelled = driver.finish(error: lateError) else {
+            Issue.record("A late error overwrote the user's cancellation")
+            return
+        }
+        #expect(driver.phase == nil)
+        driver.phase = .manual
+        guard case .completed(let error) = driver.finish(error: lateError) else {
+            Issue.record("Cancellation leaked into the next check")
+            return
+        }
+        #expect((error as? URLError)?.code == .timedOut)
     }
 
     @Test @MainActor func updatePreferencesPersistAndAutomaticUpdatesAreOptIn() throws {

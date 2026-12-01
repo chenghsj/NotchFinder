@@ -38,7 +38,7 @@ enum LocalFileOperations {
 
     static func copy(_ items: [URL], into folder: URL) throws -> [FileReversal] {
         let resolvedFolder = folder.resolvingSymlinksInPath().standardizedFileURL.path
-        return try perform(items, verb: L10n.text("複製")) { source in
+        return try perform(topLevelSources(items), verb: L10n.text("複製")) { source in
             let resolvedSource = source.resolvingSymlinksInPath().standardizedFileURL.path
             guard resolvedFolder != resolvedSource,
                   !resolvedFolder.hasPrefix(resolvedSource == "/" ? "/" : resolvedSource + "/") else {

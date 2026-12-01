@@ -331,7 +331,8 @@ final class ClipboardHistory {
             keptIDs.insert(entry.id)
         }
         for entry in entries where !entry.isPinned && entry.copiedAt > cutoff && entry.contents != .empty {
-            guard remainingCount > 0, entry.contents.byteCount <= remainingBytes else { break }
+            guard remainingCount > 0 else { break }
+            guard entry.contents.byteCount <= remainingBytes else { continue }
             remainingBytes -= entry.contents.byteCount
             remainingCount -= 1
             keptIDs.insert(entry.id)
