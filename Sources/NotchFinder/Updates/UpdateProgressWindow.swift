@@ -5,10 +5,11 @@ import SwiftUI
 @Observable
 final class UpdateProgressWindow {
     enum Stage {
-        case downloading, extracting, ready, installing
+        case checking, downloading, extracting, ready, installing
 
         var title: String {
             switch self {
+            case .checking: L10n.text("正在檢查更新…")
             case .downloading: L10n.text("正在下載更新…")
             case .extracting: L10n.text("正在準備更新…")
             case .ready: L10n.text("更新已準備就緒")
@@ -30,6 +31,10 @@ final class UpdateProgressWindow {
         case .extracting: extractionProgress
         default: nil
         }
+    }
+
+    var percentageText: String? {
+        fraction?.formatted(.percent.precision(.fractionLength(0)).rounded(rule: .down).locale(L10n.locale))
     }
 
     func show(_ stage: Stage, action: (() -> Void)? = nil) {
@@ -78,14 +83,14 @@ private struct UpdateProgressView: View {
                     .accessibilityLabel(progress.stage.title)
             }
             HStack {
-                if let fraction = progress.fraction {
-                    Text(fraction.formatted(.percent.locale(L10n.locale))).monospacedDigit()
+                if let percentage = progress.percentageText {
+                    Text(percentage).monospacedDigit()
                 } else if progress.stage == .downloading, progress.receivedBytes > 0 {
                     Text(Int64(clamping: progress.receivedBytes).formatted(.byteCount(style: .file).locale(L10n.locale)))
                 }
                 Spacer()
                 switch progress.stage {
-                case .downloading:
+                case .checking, .downloading:
                     Button(L10n.text("取消"), action: progress.performAction)
                         .keyboardShortcut(.cancelAction)
                         .accessibilityIdentifier("SUStatusCancel")

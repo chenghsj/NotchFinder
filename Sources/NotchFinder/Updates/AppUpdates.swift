@@ -1,16 +1,20 @@
 import Foundation
 
+enum UpdateCheckResult {
+    case completed((any Error)?)
+    case cancelled
+}
+
 @MainActor
 final class AppUpdates {
     private let settings: NotchSettings
     private let automaticUpdates: AutomaticUpdateLifecycle
     private let schedule: UpdateSchedule
     private lazy var updater = PreviewUpdater(settings: settings, lifecycle: automaticUpdates, schedule: schedule) {
-        [weak self] error in
-        guard let self, task != nil else { return }
-        scheduleCheck(after: schedule.nextCheckDelay(after: error))
+        [weak self] result in self?.checkFinished(result)
     }
     private var task: Task<Void, Never>?
+    private(set) var nextCheckDeadline: ContinuousClock.Instant?
 
     init(settings: NotchSettings) {
         self.settings = settings
@@ -48,13 +52,25 @@ final class AppUpdates {
         automaticUpdates.setEnabled(settings.installsUpdatesOnQuit)
         guard ProcessInfo.processInfo.environment["NOTCH_FINDER_TEST_DATA_DIR"] == nil,
               settings.checksForUpdates else { return }
-        scheduleCheck(after: 0)
+        scheduleCheck(at: .now)
     }
 
-    private func scheduleCheck(after delay: TimeInterval) {
+    func checkFinished(_ result: UpdateCheckResult) {
+        guard let nextCheckDeadline else { return }
+        switch result {
+        case .completed(let error):
+            scheduleCheck(at: .now + .seconds(schedule.nextCheckDelay(after: error)))
+        case .cancelled:
+            // The timer may already have fired while Sparkle was busy checking manually.
+            scheduleCheck(at: nextCheckDeadline)
+        }
+    }
+
+    private func scheduleCheck(at deadline: ContinuousClock.Instant) {
         task?.cancel()
+        nextCheckDeadline = deadline
         task = Task { [weak self] in
-            do { try await Task.sleep(for: .seconds(delay)) }
+            do { try await Task.sleep(until: deadline, clock: .continuous) }
             catch { return }
             guard !Task.isCancelled else { return }
             self?.checkInBackground()
@@ -72,6 +88,7 @@ final class AppUpdates {
     func stop() {
         task?.cancel()
         task = nil
+        nextCheckDeadline = nil
     }
 
     func deferQuitForUpdateCancellation(_ reply: @escaping () -> Void) -> Bool {

@@ -36,6 +36,8 @@ struct FileDropRegion: NSViewRepresentable {
     func updateNSView(_ view: Receiver, context: Context) {
         view.scope = scope
         view.browser = browser
+        let fill = Color.accentColor.opacity(0.22).resolve(in: context.environment)
+        view.highlightColor = NSColor(cgColor: fill.cgColor)
     }
 
     static func urls(from board: NSPasteboard) -> [URL]? {
@@ -68,6 +70,9 @@ struct FileDropRegion: NSViewRepresentable {
     final class Receiver: NSView {
         var scope: Scope = .table
         weak var browser: FileBrowser?
+        var highlightColor: NSColor? {
+            didSet { if oldValue != highlightColor, highlight != nil { needsDisplay = true } }
+        }
         private var sequence: Int?
         private var urls: [URL]?
         private var sourceFolders: [URL] = []
@@ -82,8 +87,8 @@ struct FileDropRegion: NSViewRepresentable {
         override func hitTest(_ point: NSPoint) -> NSView? { nil }
 
         override func draw(_ dirtyRect: NSRect) {
-            if let highlight {
-                NSColor.controlAccentColor.withAlphaComponent(0.22).setFill()
+            if let highlight, let highlightColor {
+                highlightColor.setFill()
                 NSBezierPath(roundedRect: highlight, xRadius: 6, yRadius: 6).fill()
             }
         }

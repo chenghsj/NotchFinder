@@ -280,7 +280,8 @@
 "Notch Finder 已是最新版本" = "Notch Finder Is Up to Date";
 "自動檢查更新" = "Automatically Check for Updates";
 "自動下載並安裝更新" = "Automatically Download and Install Updates";
-"Notch Finder %@ 已推出" = "Notch Finder %@ is available";
+"可更新至 Notch Finder %@" = "Update to Notch Finder %@";
+"目前安裝的版本為 %@。" = "Your installed version is %@.";
 "安裝更新" = "Install Update";
 "安裝並重新啟動" = "Install and Relaunch";
 "正在準備更新…" = "Preparing Update…";

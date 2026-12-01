@@ -3,6 +3,19 @@ import Testing
 @testable import NotchFinder
 
 struct GitHubReleaseTests {
+    @Test @MainActor func updateProgressShowsOnlyCompletedWholePercentages() {
+        let progress = UpdateProgressWindow()
+        #expect(progress.percentageText == nil)
+        progress.expectedBytes = 5_441_237
+
+        for (received, wholePercent) in [(131_072, 2), (145_000, 2), (5_441_236, 99), (5_441_237, 100)] {
+            progress.receivedBytes = UInt64(received)
+            let expectedText = (Double(wholePercent) / 100).formatted(.percent.locale(L10n.locale))
+            #expect(progress.percentageText == expectedText)
+            #expect(progress.fraction == Double(received) / Double(progress.expectedBytes))
+        }
+    }
+
     @Test func laterRemembersOnlyTheSelectedBuildUntilItsDeadline() throws {
         let domain = "NotchFinderTests.\(UUID().uuidString)"
         let defaults = try #require(UserDefaults(suiteName: domain))
@@ -36,6 +49,36 @@ struct GitHubReleaseTests {
         #expect(schedule.nextCheckDelay(after: URLError(.cancelled)) == day)
         #expect(schedule.nextCheckDelay(after: URLError(.serverCertificateUntrusted)) == day)
         #expect(schedule.nextCheckDelay(after: NSError(domain: "SUSparkleErrorDomain", code: 3001)) == day)
+    }
+
+    @Test @MainActor func cancellingManualCheckKeepsTheOriginalBackgroundRetryDeadline() throws {
+        let domain = "NotchFinderTests.\(UUID().uuidString)"
+        let defaults = try #require(UserDefaults(suiteName: domain))
+        defer { defaults.removePersistentDomain(forName: domain) }
+        let updates = AppUpdates(settings: NotchSettings(defaults: defaults))
+        updates.restart()
+        defer { updates.stop() }
+
+        let due = try #require(updates.nextCheckDeadline)
+        #expect(due <= .now)
+        updates.checkFinished(.cancelled)
+        #expect(updates.nextCheckDeadline == due)
+
+        let beforeFailure = ContinuousClock.now
+        updates.checkFinished(.completed(URLError(.timedOut)))
+        let retry = try #require(updates.nextCheckDeadline)
+        #expect(retry >= beforeFailure + .seconds(15 * 60))
+        #expect(retry <= .now + .seconds(15 * 60))
+        updates.checkFinished(.cancelled)
+        #expect(updates.nextCheckDeadline == retry)
+
+        updates.checkFinished(.completed(nil))
+        let daily = try #require(updates.nextCheckDeadline)
+        #expect(daily >= beforeFailure + .seconds(24 * 60 * 60))
+
+        updates.stop()
+        updates.checkFinished(.cancelled)
+        #expect(updates.nextCheckDeadline == nil)
     }
 
     @Test @MainActor func updatePreferencesPersistAndAutomaticUpdatesAreOptIn() throws {

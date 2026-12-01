@@ -7,12 +7,12 @@ import os
 final class PreviewUpdater: NSObject, SPUUpdaterDelegate {
     private let lifecycle: AutomaticUpdateLifecycle
     private let driver: PreviewUpdateDriver
-    private let checkFinished: ((any Error)?) -> Void
+    private let checkFinished: (UpdateCheckResult) -> Void
     private var updater: SPUUpdater?
     private static let logger = Logger(subsystem: "local.notchfinder.app", category: "Updates")
 
     init(settings: NotchSettings, lifecycle: AutomaticUpdateLifecycle, schedule: UpdateSchedule,
-         checkFinished: @escaping ((any Error)?) -> Void) {
+         checkFinished: @escaping (UpdateCheckResult) -> Void) {
         self.lifecycle = lifecycle
         self.checkFinished = checkFinished
         driver = PreviewUpdateDriver(settings: settings, lifecycle: lifecycle, schedule: schedule)
@@ -39,7 +39,7 @@ final class PreviewUpdater: NSObject, SPUUpdaterDelegate {
             } catch {
                 Self.logger.error("Sparkle failed to start: \(error.localizedDescription, privacy: .public)")
                 if manually { driver.showError(error) }
-                checkFinished(error)
+                checkFinished(.completed(error))
                 return
             }
         }
@@ -61,8 +61,7 @@ final class PreviewUpdater: NSObject, SPUUpdaterDelegate {
     func updater(_ updater: SPUUpdater, shouldDownloadReleaseNotesForUpdate updateItem: SUAppcastItem) -> Bool { false }
 
     func updater(_ updater: SPUUpdater, didFinishUpdateCycleFor updateCheck: SPUUpdateCheck, error: (any Error)?) {
-        driver.finish()
-        checkFinished(error)
+        checkFinished(driver.finish(error: error))
         lifecycle.didFinish()
     }
 }
@@ -79,6 +78,11 @@ private final class PreviewUpdateDriver: NSObject, SPUUserDriver {
     private let lifecycle: AutomaticUpdateLifecycle
     private let schedule: UpdateSchedule
     private let progress = UpdateProgressWindow()
+    private var cancelledManualCheck = false
+
+    private var installedVersion: String? {
+        Bundle.main.object(forInfoDictionaryKey: "CFBundleShortVersionString") as? String
+    }
 
     init(settings: NotchSettings, lifecycle: AutomaticUpdateLifecycle, schedule: UpdateSchedule) {
         self.settings = settings
@@ -86,13 +90,18 @@ private final class PreviewUpdateDriver: NSObject, SPUUserDriver {
         self.schedule = schedule
     }
 
-    func finish() {
+    func finish(error: (any Error)?) -> UpdateCheckResult {
+        let result: UpdateCheckResult = cancelledManualCheck && error == nil ? .cancelled : .completed(error)
+        cancelledManualCheck = false
         progress.close()
         phase = nil
+        return result
     }
 
     func showUpdateFound(with item: SUAppcastItem, state: SPUUserUpdateState,
                          reply: @escaping (SPUUserUpdateChoice) -> Void) {
+        // Sparkle may finish loading the feed before it processes the cancellation.
+        cancelledManualCheck = false
         if phase == .background {
             guard settings.checksForUpdates else { return reply(.dismiss) }
             if settings.installsUpdatesOnQuit {
@@ -105,8 +114,17 @@ private final class PreviewUpdateDriver: NSObject, SPUUserDriver {
             if schedule.isDeferred(item.versionString) { return reply(.dismiss) }
         }
 
+        progress.close()
         let alert = NSAlert()
-        alert.messageText = L10n.text("Notch Finder %@ 已推出", item.displayVersionString)
+        var available = item.displayVersionString
+        if var installed = installedVersion {
+            if installed == available, let build = Bundle.main.object(forInfoDictionaryKey: "CFBundleVersion") as? String {
+                installed += " (\(build))"
+                available += " (\(item.versionString))"
+            }
+            alert.informativeText = L10n.text("目前安裝的版本為 %@。", installed)
+        }
+        alert.messageText = L10n.text("可更新至 Notch Finder %@", available)
         let install = state.stage == .installing ? "安裝並重新啟動" : "安裝更新"
         alert.addButton(withTitle: L10n.text(install))
         alert.addButton(withTitle: L10n.text("稍後")).keyEquivalent = "\u{1B}"
@@ -144,13 +162,20 @@ private final class PreviewUpdateDriver: NSObject, SPUUserDriver {
         reply(SUUpdatePermissionResponse(automaticUpdateChecks: false, sendSystemProfile: false))
     }
 
-    func showUserInitiatedUpdateCheck(cancellation: @escaping () -> Void) {}
+    func showUserInitiatedUpdateCheck(cancellation: @escaping () -> Void) {
+        NSApp.activate()
+        progress.show(.checking) { [weak self] in
+            self?.cancelledManualCheck = true
+            cancellation()
+        }
+    }
     func showUpdateReleaseNotes(with downloadData: SPUDownloadData) {}
     func showUpdateReleaseNotesFailedToDownloadWithError(_ error: any Error) {}
 
     func showUpdateNotFoundWithError(_ error: any Error, acknowledgement: @escaping () -> Void) {
         defer { acknowledgement() }
         if phase == .manual {
+            progress.close()
             let reason = (error as NSError).userInfo[SPUNoUpdateFoundReasonKey] as? NSNumber
             switch reason.flatMap({ SPUNoUpdateFoundReason(rawValue: $0.int32Value) }) {
             case .onLatestVersion, .onNewerThanLatestVersion: break
@@ -160,6 +185,9 @@ private final class PreviewUpdateDriver: NSObject, SPUUserDriver {
             }
             let alert = NSAlert()
             alert.messageText = L10n.text("Notch Finder 已是最新版本")
+            if let installedVersion {
+                alert.informativeText = L10n.text("目前安裝的版本為 %@。", installedVersion)
+            }
             alert.addButton(withTitle: L10n.text("確定"))
             NSApp.activate()
             alert.runModal()
@@ -172,6 +200,7 @@ private final class PreviewUpdateDriver: NSObject, SPUUserDriver {
     }
 
     func showError(_ error: any Error) {
+        progress.close()
         NSApp.activate()
         if settings.interfaceLanguage == .system {
             NSAlert(error: error).runModal()

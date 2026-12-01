@@ -40,21 +40,16 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuItemValidation {
             L10n.select(language)
             self?.updateLanguage()
         }
-        controller.openSettings = { [weak self] in self?.openPreferences() }
         configureAppMenu()
-        let dockVisibility = DockIconVisibility(
+        dockIconVisibility = DockIconVisibility(
             settings: settings,
             application: NSApp,
             isPreferencesVisible: { [weak self] in self?.preferences.isVisible == true }
         )
-        dockIconVisibility = dockVisibility
-        preferences.onWindowDidLeaveForeground = { [weak dockVisibility] in
-            dockVisibility?.flushPendingAccessoryHide()
-        }
 
         let opensPreferences = ProcessInfo.processInfo.arguments.contains("--settings")
-        let startupDirectory = opensPreferences || settings.opensClipboardAtStartup || !controller.browser.isBrowsingFolder
-            ? nil : controller.browser.directory
+        let opensFolder = !opensPreferences && !settings.opensClipboardAtStartup && settings.startSearch == nil
+        let startupDirectory = opensFolder ? (settings.startDirectory ?? FileManager.default.homeDirectoryForCurrentUser) : nil
         Task { [weak self] in
             let needsPermission = await Task.detached(priority: .userInitiated) {
                 FileAccess.needsStartupPermission(for: startupDirectory)
@@ -65,6 +60,13 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuItemValidation {
 
     private func finishLaunching(needsPermission: Bool, opensPreferences: Bool) {
         let opensFileAccessSettings = needsPermission && FileAccess.confirmRequest()
+        if opensFileAccessSettings { FileAccess.openSystemSettings() }
+
+        // Creating the browser loads sidebar locations and mounted volumes.
+        controller.openSettings = { [weak self] in self?.openPreferences() }
+        preferences.onWindowDidLeaveForeground = { [weak self] in
+            self?.dockIconVisibility?.flushPendingAccessoryHide()
+        }
 
         // macOS remembers menu bar apps even after their temporary bundles are deleted.
         if ProcessInfo.processInfo.environment["NOTCH_FINDER_TEST_DATA_DIR"] == nil {
@@ -90,9 +92,10 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuItemValidation {
         updatePreferencesKey(shortcuts[.settings])
 
         controller.start()
-        if opensFileAccessSettings { FileAccess.openSystemSettings() }
-        else if opensPreferences { openPreferences() }
-        else { controller.showPanel() }
+        if !opensFileAccessSettings {
+            if opensPreferences { openPreferences() }
+            else { controller.showPanel() }
+        }
 
         settings.updatePreferencesDidChange = { [weak self] in self?.updates.restart() }
         updates.restart()
