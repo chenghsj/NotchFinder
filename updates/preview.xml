@@ -4,17 +4,17 @@ IMPORTANT: This file was signed by Sparkle. Any modifications to this file requi
     <channel>
         <title>NotchFinder</title>
         <item>
-            <title>0.1.7</title>
-            <pubDate>Tue, 01 Dec 2026 16:39:15 +0800</pubDate>
-            <link>https://github.com/chenghsj/NotchFinder/releases/tag/v0.1.7</link>
-            <sparkle:version>8</sparkle:version>
-            <sparkle:shortVersionString>0.1.7</sparkle:shortVersionString>
+            <title>0.1.8</title>
+            <pubDate>Wed, 02 Dec 2026 15:29:13 +0800</pubDate>
+            <link>https://github.com/chenghsj/NotchFinder/releases/tag/v0.1.8</link>
+            <sparkle:version>9</sparkle:version>
+            <sparkle:shortVersionString>0.1.8</sparkle:shortVersionString>
             <sparkle:minimumSystemVersion>14.0</sparkle:minimumSystemVersion>
             <sparkle:hardwareRequirements>arm64</sparkle:hardwareRequirements>
-            <enclosure url="https://github.com/chenghsj/NotchFinder/releases/download/v0.1.7/NotchFinder-0.1.7-arm64.dmg" length="5451695" type="application/octet-stream" sparkle:edSignature="NoRbRfPakDLNHO7bL6UY1oz/pxsk6gwq0Vqk5sGpDgHNCNBKzeWJrXWGYfkbgHrNd9wDNyEAhnwX2M3++SnWCA=="></enclosure>
+            <enclosure url="https://github.com/chenghsj/NotchFinder/releases/download/v0.1.8/NotchFinder-0.1.8-arm64.dmg" length="5472121" type="application/octet-stream" sparkle:edSignature="PkPOUw+T+wq8DPSuSIROfeWmG2fjH3YieDPaCaBtqKLk0dLG9C0YCn4aLWjbsnR75+/36tYgR9GlAqFiJSLeAQ=="></enclosure>
         </item>
     </channel>
 </rss><!-- sparkle-signatures:
-edSignature: AOenuQBJcHVGSfX0NJgOHxxdKqWCUFzQ4J+5G0ve6iDDCmflDTqZQOYLflSGaeHG0kKtFkwXYFEsjcJmQkpHCg==
+edSignature: 4gu7Z7S3QEzVjR8RqvK3I3qDDnftSlZRw6/H41CEoAONZbnr+nsTdOolwfPkozMI1RcWhmcMvygP9EgeMuKQDg==
 length: 1220
 -->
