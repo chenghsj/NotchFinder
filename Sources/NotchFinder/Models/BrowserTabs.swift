@@ -39,6 +39,7 @@ final class BrowserTabs {
             if isPanelVisible && !showsClipboard {
                 active.browser.receive(result)
             } else {
+                if case .finderCleanup(nil) = result { return }
                 pendingOperationMessage = result.message
                 active.browser.showOperationMessage(result.message)
             }

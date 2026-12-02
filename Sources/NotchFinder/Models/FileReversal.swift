@@ -20,7 +20,9 @@ struct FileReversal: Sendable {
     struct Identity: Equatable, Sendable {
         let device: dev_t
         let inode: ino_t
-        let isDirectory: Bool
+        private let fileType: mode_t
+        var isDirectory: Bool { fileType == S_IFDIR }
+        var isRegularFile: Bool { fileType == S_IFREG }
         let createdSeconds: Int
         let createdNanoseconds: Int
 
@@ -36,7 +38,7 @@ struct FileReversal: Sendable {
             }
             device = info.st_dev
             inode = info.st_ino
-            isDirectory = info.st_mode & S_IFMT == S_IFDIR
+            fileType = info.st_mode & S_IFMT
             createdSeconds = info.st_birthtimespec.tv_sec
             createdNanoseconds = info.st_birthtimespec.tv_nsec
         }

@@ -232,6 +232,19 @@ extension FileBrowser {
         }
     }
 
+    func finishFinderInstall(_ cleanup: FinderAppCopy.Cleanup) async {
+        await fileHistory.performWhenAvailable(from: self) {
+            let worker = Task.detached(priority: .utility) {
+                cleanup.perform()
+            }
+            let outcome = await withTaskCancellationHandler { await worker.value } onCancel: { worker.cancel() }
+            guard let outcome else { return nil }
+            fileHistory.record(outcome.reversals)
+            if Task.isCancelled && outcome.reversals.isEmpty { return nil }
+            return .finderCleanup(outcome.warning)
+        }
+    }
+
     func compressItems(_ items: Set<URL>) {
         guard !showsTrash else { return }
         let chosen = urls(for: items)

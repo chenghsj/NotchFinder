@@ -637,6 +637,11 @@ final class FileBrowser {
     }
 
     func receive(_ result: FileOperationHistory.Completion) {
+        if case .finderCleanup(let warning) = result {
+            contentRefresh.reload(quietly: true)
+            if let warning { showOperationMessage(warning) }
+            return
+        }
         if !visitInstalledApplicationsFolder() { reload() }
         showOperationMessage(result.message)
     }

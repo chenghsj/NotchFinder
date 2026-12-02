@@ -124,10 +124,8 @@ final class NotchController: NSObject {
         NSApp.appearance = settings.appearance.colorMode.appearance
         settings.colorModeDidChange = { NSApp.appearance = $0.appearance }
         settings.hoverPreferencesDidChange = { [weak self] in self?.updateHoverTimer() }
-        finderInstalls.didFinish = { [weak self] outcome in
-            guard let self else { return }
-            browser.fileHistory.record(outcome.reversals)
-            if let warning = outcome.warning { browser.showOperationMessage(warning) }
+        finderInstalls.copyDidComplete = { [weak self] cleanup in
+            await self?.browser.finishFinderInstall(cleanup)
         }
         settings.installerCleanupDidChange = { [weak self] in
             guard let self else { return }

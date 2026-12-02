@@ -82,19 +82,22 @@ enum DiskImageInstall {
             reversals.append(try LocalFileOperations.publishCopy(draft, to: destination))
         }
 
-        let warning: String?
-        do {
-            if let candidate = try cleanupCandidate.get() { reversals.append(try candidate.perform()) }
-            warning = nil
-        } catch {
-            warning = L10n.text("已安裝「%@」，安裝磁碟清理未完成：%@", name, error.localizedDescription)
-        }
-        return Outcome(reversals: reversals, warning: warning)
+        return finishCleanup(cleanupCandidate, for: source, reversals: reversals)
     }
 
-    struct Cleanup {
+    static func finishCleanup(_ candidate: Result<Cleanup?, Error>, for app: URL, reversals: [FileReversal] = []) -> Outcome {
+        do {
+            guard let cleanup = try candidate.get() else { return Outcome(reversals: reversals, warning: nil) }
+            return Outcome(reversals: reversals + [try cleanup.perform()], warning: nil)
+        } catch {
+            return Outcome(reversals: reversals, warning:
+                L10n.text("已安裝「%@」，安裝磁碟清理未完成：%@", app.lastPathComponent, error.localizedDescription))
+        }
+    }
+
+    struct Cleanup: Sendable {
         private let image: Image
-        private let identifier: NSObject
+        private let identifier: FileReversal.Identity
 
         init?(containing app: URL) throws {
             guard let volume = try? app.resourceValues(forKeys: [.volumeURLKey]).volume, volume.path != "/",
@@ -107,7 +110,7 @@ enum DiskImageInstall {
             try Task.checkCancellation()
             try eject(image, identifier: identifier)
             guard try mountedRecords(for: image.file, in: imageInfo()).isEmpty,
-                  try imageIdentifier(image.file).isEqual(identifier) else {
+                  try imageIdentifier(image.file) == identifier else {
                 throw LocalFileOperations.Failure(L10n.text("無法確認安裝磁碟已退出或映像檔仍是同一個檔案"))
             }
             try Task.checkCancellation()
@@ -139,7 +142,7 @@ enum DiskImageInstall {
         }.first
     }
 
-    private static func eject(_ image: Image, identifier: NSObject) throws {
+    private static func eject(_ image: Image, identifier: FileReversal.Identity) throws {
         guard let device = image.device else {
             throw LocalFileOperations.Failure(L10n.text("無法確認安裝映像檔對應的磁碟裝置"))
         }
@@ -148,7 +151,7 @@ enum DiskImageInstall {
             if delay > 0 { Thread.sleep(forTimeInterval: delay) }
             try Task.checkCancellation()
             let records = try mountedRecords(for: image.file, in: imageInfo())
-            guard try imageIdentifier(image.file).isEqual(identifier) else {
+            guard try imageIdentifier(image.file) == identifier else {
                 throw LocalFileOperations.Failure(L10n.text("安裝映像檔已變更"))
             }
             if records.isEmpty { return }
@@ -175,11 +178,9 @@ enum DiskImageInstall {
         }
     }
 
-    private static func imageIdentifier(_ file: URL) throws -> NSObject {
-        let metadata = try URL(fileURLWithPath: file.path)
-            .resourceValues(forKeys: [.isRegularFileKey, .isSymbolicLinkKey, .fileResourceIdentifierKey])
-        guard metadata.isRegularFile == true, metadata.isSymbolicLink != true,
-              let identifier = metadata.fileResourceIdentifier as? NSObject else {
+    private static func imageIdentifier(_ file: URL) throws -> FileReversal.Identity {
+        let identifier = try FileReversal.Identity(at: file)
+        guard identifier.isRegularFile else {
             throw LocalFileOperations.Failure(L10n.text("無法確認對應的 .dmg 檔案"))
         }
         return identifier

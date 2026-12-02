@@ -7,11 +7,12 @@ final class FileOperationHistory {
     enum Completion {
         case files(String?)
         case installed(from: FileBrowser.Destination, into: URL, warning: String?)
+        case finderCleanup(String?)
         case emptiedTrash(String?, TrashRemovalRequest?)
 
         var message: String? {
             switch self {
-            case .files(let message), .installed(_, _, let message), .emptiedTrash(let message, _): message
+            case .files(let message), .installed(_, _, let message), .finderCleanup(let message), .emptiedTrash(let message, _): message
             }
         }
     }
@@ -23,6 +24,7 @@ final class FileOperationHistory {
     }
 
     @ObservationIgnored private var pendingQuit: (() -> Void)?
+    @ObservationIgnored private var waitingOperations: [CheckedContinuation<Void, Never>] = []
 
     func deferQuitIfRunning(_ reply: @escaping () -> Void) -> Bool {
         guard isRunning else { return false }
@@ -79,20 +81,39 @@ final class FileOperationHistory {
         }
     }
 
-    private func finish(_ result: Completion, from origin: FileBrowser) {
-        let reply = pendingQuit
-        pendingQuit = nil
+    // A completed Finder copy can arrive while a user operation owns the reservation.
+    func performWhenAvailable(from origin: FileBrowser, _ operation: @MainActor () async -> Completion?) async {
+        guard !Task.isCancelled else { return }
+        if isRunning {
+            await withCheckedContinuation { waitingOperations.append($0) }
+        } else {
+            isRunning = true
+        }
+        let result = Task.isCancelled ? nil : await operation()
+        finish(result, from: origin)
+    }
+
+    private func finish(_ result: Completion?, from origin: FileBrowser) {
+        let next = waitingOperations.isEmpty ? nil : waitingOperations.removeFirst()
+        isRunning = next != nil
         if case .emptiedTrash(let message, let request) = result {
             trashProgress = nil
             trashFailure = request.map { (message, $0) }
         }
-        isRunning = false
         if case .installed(let source, let applications, _) = result {
             origin.revealAfterInstall(from: source, into: applications)
         }
-        if let deliver { deliver(result) }
-        else { origin.receive(result) }
-        reply?()
+        if let result {
+            if let deliver { deliver(result) }
+            else { origin.receive(result) }
+        }
+        if let next {
+            next.resume()
+        } else if !isRunning {
+            let reply = pendingQuit
+            pendingQuit = nil
+            reply?()
+        }
     }
 
     func clearTrashFailure() { trashFailure = nil }
