@@ -156,13 +156,22 @@ extension FileBrowser {
         _ = pasteboard.setString(chosen.map(\.path).joined(separator: "\n"), forType: .string)
     }
 
-    func pasteItems(cleanupInstaller: Bool = false) {
-        guard isBrowsingFolder else { return }
-        pasteItems(ClipboardContents.fileURLs(from: .general), cleanupInstaller: cleanupInstaller)
+    var canPasteItems: Bool {
+        guard isBrowsingFolder, !isUpdatingFiles else { return false }
+        guard let trash = sidebar.trashDirectory?.resolvingSymlinksInPath() else { return true }
+        let target = directory.resolvingSymlinksInPath()
+        var relationship = FileManager.URLRelationship.other
+        do {
+            try FileManager.default.getRelationship(&relationship, ofDirectoryAt: trash, toItemAt: target)
+            return relationship == .other
+        } catch {
+            return !target.pathComponents.starts(with: trash.pathComponents)
+        }
     }
 
-    func pasteItems(_ sources: [URL], cleanupInstaller: Bool) {
-        guard isBrowsingFolder else { return }
+    func pasteItems(_ sources: [URL]? = nil, cleanupInstaller: Bool = false) {
+        guard canPasteItems else { return }
+        let sources = sources ?? ClipboardContents.fileURLs(from: .general)
         guard !sources.isEmpty else { showOperationMessage(L10n.text("剪貼簿裡沒有檔案")); return }
         let folder = directory
         if cleanupInstaller, sources.count == 1, let app = sources.first,

@@ -612,6 +612,49 @@ struct ArchitectureRegressionTests {
         #expect(FileDropRegion.urls(from: board) == nil)
     }
 
+    @Test @available(macOS 14.4, *)
+    func filePasteUsesTheSameDestinationRulesAsTheMenu() async throws {
+        let fixture = try TestWorkspace()
+        defer { fixture.cleanUp() }
+        let trash = try fixture.createFolder("Trash")
+        let folder = try fixture.createFolder("Trash Backup")
+        let source = fixture.directory.appending(path: "Note.txt")
+        try Data([1]).write(to: source)
+        let sidebar = SidebarLocations(defaults: fixture.defaults, trashDirectory: trash)
+        let browser = FileBrowser(initialDirectory: trash, sidebar: sidebar, settings: NotchSettings(defaults: fixture.defaults))
+        func pasteMenuItem() -> NSMenuItem? {
+            NSHostingMenu(rootView: FileCommands(browser: browser, items: [], cleanupInstaller: false))
+                .item(withTitle: L10n.text("貼上項目"))
+        }
+
+        #expect(pasteMenuItem() == nil)
+        #expect(!browser.canPasteItems)
+        browser.pasteItems(cleanupInstaller: false)
+        browser.pasteItems([source], cleanupInstaller: false)
+        #expect(!browser.isUpdatingFiles && browser.openError == nil)
+        #expect(!FileManager.default.fileExists(atPath: trash.appending(path: "Note.txt").path))
+
+        let nested = trash.appending(path: "Subfolder", directoryHint: .isDirectory)
+        try FileManager.default.createDirectory(at: nested, withIntermediateDirectories: false)
+        let link = fixture.directory.appending(path: "Link")
+        try FileManager.default.createSymbolicLink(at: link, withDestinationURL: nested)
+        for target in [nested, link] {
+            browser.navigate(to: target)
+            #expect(!browser.canPasteItems)
+            #expect(pasteMenuItem()?.isEnabled != true)
+            browser.pasteItems([source], cleanupInstaller: false)
+            #expect(!browser.isUpdatingFiles)
+        }
+
+        browser.navigate(to: folder)
+        #expect(browser.canPasteItems)
+        #expect(pasteMenuItem()?.isEnabled == true)
+        browser.pasteItems([source], cleanupInstaller: false)
+        #expect(!browser.canPasteItems)
+        try await waitUntil { !browser.isUpdatingFiles }
+        #expect(try Data(contentsOf: folder.appending(path: "Note.txt")) == Data([1]))
+    }
+
     @Test func acceptingADropReservesTheFileOperationWhileItsURLsLoad() async throws {
         let fixture = try TestWorkspace()
         defer { fixture.cleanUp() }

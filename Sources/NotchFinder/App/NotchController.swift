@@ -93,7 +93,7 @@ final class NotchController: NSObject {
     private lazy var clipboardPaste = ClipboardPaste(history: clipboardHistory, desktop: .live, folder: { [weak self] in
         guard let self, browser.isBrowsingFolder else { return nil }
         let browser = browser
-        return ClipboardPaste.Folder(available: !browser.isUpdatingFiles) { [weak self] urls in
+        return ClipboardPaste.Folder(available: browser.canPasteItems) { [weak self] urls in
             guard let self else { return }
             tabs.closeClipboard()
             browser.pasteItems(urls, cleanupInstaller: settings.cleansDiskImageAfterInstall)
@@ -553,7 +553,7 @@ final class NotchController: NSObject {
                 if !event.isARepeat { clipboardHistory.refreshPreview() }
                 return true
             case .goToFolder, .paste:
-                if event.isARepeat { return true }
+                if event.isARepeat || (command == .paste && !browser.canPasteItems) { return true }
                 tabs.closeClipboard()
             case .back, .forward, .parent, .togglePanel, .settings, .pin, .filter, .newTab, .closeTab, .nextTab, .previousTab:
                 break
