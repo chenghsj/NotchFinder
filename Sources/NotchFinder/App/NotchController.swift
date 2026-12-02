@@ -79,6 +79,7 @@ final class NotchController: NSObject {
     private var visibility = PanelVisibility()
     private var preferredPanelSize: CGSize
     private var sizeBeforeResize: CGSize?
+    private let finderInstalls = FinderInstallMonitor()
     private var hoverTimer: Timer?
     private var isStarted = false
     private var isScreenAsleep = false
@@ -123,6 +124,16 @@ final class NotchController: NSObject {
         NSApp.appearance = settings.appearance.colorMode.appearance
         settings.colorModeDidChange = { NSApp.appearance = $0.appearance }
         settings.hoverPreferencesDidChange = { [weak self] in self?.updateHoverTimer() }
+        finderInstalls.didFinish = { [weak self] outcome in
+            guard let self else { return }
+            browser.fileHistory.record(outcome.reversals)
+            if let warning = outcome.warning { browser.showOperationMessage(warning) }
+        }
+        settings.installerCleanupDidChange = { [weak self] in
+            guard let self else { return }
+            if settings.cleansDiskImageAfterInstall { finderInstalls.start() } else { finderInstalls.stop() }
+        }
+        if settings.cleansDiskImageAfterInstall { finderInstalls.start() }
         clipboardHistory.resumeIfEnabled()
         if settings.opensClipboardAtStartup { tabs.showClipboard() }
         updateDisplays()
@@ -149,6 +160,7 @@ final class NotchController: NSObject {
 
     func stop() {
         isStarted = false
+        finderInstalls.stop()
         hoverTimer?.invalidate()
         hoverTimer = nil
     }

@@ -294,7 +294,7 @@ struct PreferencesView: View {
             }
             Section(L10n.text("安裝")) {
                 Toggle(L10n.text("安裝後退出磁碟並將 .dmg 移到垃圾桶"), isOn: $settings.cleansDiskImageAfterInstall)
-                Text(L10n.text("適用於透過 Notch Finder 從 .dmg 安裝應用程式。"))
+                Text(L10n.text("Notch Finder 執行時，在 Finder 將單一 App 從 .dmg 拖到「應用程式」，或使用 Notch Finder 的安裝指令，皆會在安裝後清理。"))
                     .font(.caption)
                     .foregroundStyle(.secondary)
             }

@@ -242,7 +242,7 @@
 "返回目前的資料夾" = "Return to Current Folder";
 "這個資料夾是空的" = "This Folder Is Empty";
 "連接的伺服器" = "Connected Servers";
-"適用於透過 Notch Finder 從 .dmg 安裝應用程式。" = "Applies to apps installed from a .dmg through Notch Finder.";
+"Notch Finder 執行時，在 Finder 將單一 App 從 .dmg 拖到「應用程式」，或使用 Notch Finder 的安裝指令，皆會在安裝後清理。" = "While Notch Finder is running, cleanup also works when you drag a single app from a .dmg to Applications in Finder.";
 "選擇" = "Choose";
 "選擇…" = "Choose…";
 "重新命名" = "Rename";

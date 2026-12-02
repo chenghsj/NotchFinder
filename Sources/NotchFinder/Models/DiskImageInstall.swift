@@ -63,12 +63,7 @@ enum DiskImageInstall {
 
         let name = source.lastPathComponent
         let destination = directory.appendingPathComponent(name, isDirectory: true)
-        let cleanupCandidate = Result { () -> (Image, NSObject)? in
-            guard cleanup, let volume = try? source.resourceValues(forKeys: [.volumeURLKey]).volume,
-                  volume.path != "/",
-                  let image = try mountedImage(at: volume, in: imageInfo()) else { return nil }
-            return (image, try imageIdentifier(image.file))
-        }
+        let cleanupCandidate = Result { cleanup ? try Cleanup(containing: source) : nil }
 
         var reversals: [FileReversal] = []
         if manager.fileExists(atPath: destination.path) {
@@ -89,18 +84,35 @@ enum DiskImageInstall {
 
         let warning: String?
         do {
-            guard let (image, identifier) = try cleanupCandidate.get() else { return Outcome(reversals: reversals, warning: nil) }
-            try eject(image, identifier: identifier)
-            guard try mountedRecords(for: image.file, in: imageInfo()).isEmpty,
-                  try imageIdentifier(image.file).isEqual(identifier) else {
-                throw LocalFileOperations.Failure(L10n.text("無法確認安裝磁碟已退出或映像檔仍是同一個檔案"))
-            }
-            reversals.append(try .trash(image.file))
+            if let candidate = try cleanupCandidate.get() { reversals.append(try candidate.perform()) }
             warning = nil
         } catch {
             warning = L10n.text("已安裝「%@」，安裝磁碟清理未完成：%@", name, error.localizedDescription)
         }
         return Outcome(reversals: reversals, warning: warning)
+    }
+
+    struct Cleanup {
+        private let image: Image
+        private let identifier: NSObject
+
+        init?(containing app: URL) throws {
+            guard let volume = try? app.resourceValues(forKeys: [.volumeURLKey]).volume, volume.path != "/",
+                  let image = try mountedImage(at: volume, in: imageInfo()) else { return nil }
+            self.image = image
+            identifier = try imageIdentifier(image.file)
+        }
+
+        func perform() throws -> FileReversal {
+            try Task.checkCancellation()
+            try eject(image, identifier: identifier)
+            guard try mountedRecords(for: image.file, in: imageInfo()).isEmpty,
+                  try imageIdentifier(image.file).isEqual(identifier) else {
+                throw LocalFileOperations.Failure(L10n.text("無法確認安裝磁碟已退出或映像檔仍是同一個檔案"))
+            }
+            try Task.checkCancellation()
+            return try .trash(image.file)
+        }
     }
 
     static func ejectMountedImage(at volume: URL) throws -> Bool {
@@ -134,6 +146,7 @@ enum DiskImageInstall {
         let retryDelays: [TimeInterval] = [0, 0.35, 0.7, 1]
         for (attempt, delay) in retryDelays.enumerated() {
             if delay > 0 { Thread.sleep(forTimeInterval: delay) }
+            try Task.checkCancellation()
             let records = try mountedRecords(for: image.file, in: imageInfo())
             guard try imageIdentifier(image.file).isEqual(identifier) else {
                 throw LocalFileOperations.Failure(L10n.text("安裝映像檔已變更"))

@@ -45,7 +45,7 @@ Enable **Automatically Check for Updates** to receive update notifications. Notc
 - Open Recents, Downloads, iCloud Drive, mounted drives, and colored Finder tags from the sidebar. Drag a folder into Favorites to keep it handy, or drag files onto a sidebar tag to label them.
 - Preview files and folder contents with Quick Look, or inspect metadata, folder sizes, lock state, and Finder tags with Get Info. Drag files into other apps, drag files to the notch to open the panel and drop them into a folder, or use the context menu to open with another app, duplicate, copy, rename, create and color custom Finder tags, put back from Trash, or delete immediately.
 - Search, pin, delete, and preview text, images, and files from the clipboard. Copy items back to the clipboard, paste text or images into the previous app, or paste files into the current folder.
-- Install an app from a mounted disk image using **Install in Applications** in its context menu. In **Settings → File Browser**, you can choose to eject the volume and move the `.dmg` to Trash after installation.
+- Install an app from a mounted disk image using **Install in Applications** in its context menu. In **Settings → File Browser**, you can choose to eject the volume and move the `.dmg` to Trash after installation. With this setting enabled and Notch Finder running, dragging a single app from a mounted DMG to Applications in macOS Finder also cleans up the installer once the copy is complete.
 - Resize the panel by dragging its sides or bottom corners. Adjust the interface size, theme, accent color, and hover behavior in Settings. The panel respects the macOS Reduce Motion setting.
 
 ## Build from source

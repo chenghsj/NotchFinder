@@ -132,6 +132,7 @@ final class NotchSettings {
     @ObservationIgnored var interfaceLanguageDidChange: ((InterfaceLanguage) -> Void)?
     @ObservationIgnored var updatePreferencesDidChange: (() -> Void)?
     @ObservationIgnored var filePresentationDidChange: (() -> Void)?
+    @ObservationIgnored var installerCleanupDidChange: (() -> Void)?
     @ObservationIgnored var hoverPreferencesDidChange: (() -> Void)?
     @ObservationIgnored var showsHiddenItemsDidChange: ((Bool) -> Void)?
 
@@ -233,7 +234,12 @@ final class NotchSettings {
             if groupsByAddedDate != oldValue { filePresentationDidChange?() }
         }
     }
-    var cleansDiskImageAfterInstall: Bool { didSet { defaults.set(cleansDiskImageAfterInstall, forKey: "cleansDiskImageAfterInstall") } }
+    var cleansDiskImageAfterInstall: Bool {
+        didSet {
+            defaults.set(cleansDiskImageAfterInstall, forKey: "cleansDiskImageAfterInstall")
+            if oldValue != cleansDiskImageAfterInstall { installerCleanupDidChange?() }
+        }
+    }
     var defaultDisplayMode: FileDisplayMode {
         didSet {
             defaults.set(defaultDisplayMode.rawValue, forKey: "fileDisplayMode")
