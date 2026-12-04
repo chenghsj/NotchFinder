@@ -175,6 +175,45 @@ struct ClipboardHistoryStoreTests {
         history.setPreviewVisible(false)
     }
 
+    @Test(arguments: [false, true])
+    func aNewPinCannotDisplaceExistingPins(atByteLimit: Bool) throws {
+        let fixture = try Fixture()
+        defer { fixture.cleanUp() }
+        let board = NSPasteboard.withUniqueName()
+        defer { board.releaseGlobally() }
+        let store = ClipboardHistoryStore(url: fixture.archive)
+        let originals: [ClipboardHistory.Entry]
+        if atByteLimit {
+            let image = Data(repeating: 0, count: ClipboardHistoryStore.maxPayloadBytes - 1)
+            originals = [.init(copiedAt: .now, contents: .image(type: "public.png", data: image), isPinned: true)]
+        } else {
+            originals = (0..<ClipboardHistoryStore.maxEntries).map {
+                .init(copiedAt: .now, contents: .text("Pin \($0)"), isPinned: true)
+            }
+        }
+        try store.save(originals)
+        let history = ClipboardHistory(pasteboard: board, defaults: fixture.defaults, storageURL: fixture.archive)
+        history.setPreviewVisible(true)
+        try #require(board.setString("New pin", forType: .string))
+        history.setRecording(true)
+        defer { history.setRecording(false); history.setPreviewVisible(false) }
+        let current = try #require(history.timeline.rows.first)
+        #expect(history.pinAvailability(for: current) == .atCapacity)
+        history.togglePin(current)
+        history.finishSaving()
+        #expect(history.entries == originals)
+        #expect(try store.load().entries == originals)
+
+        let released = try #require(originals.last)
+        history.togglePin(.recorded(released))
+        #expect(history.pinAvailability(for: current) == .available)
+        history.togglePin(current)
+        history.finishSaving()
+        let saved = try store.load().entries.filter(\.isPinned)
+        #expect(saved.first?.contents == .text("New pin"))
+        #expect(saved.dropFirst().map(\.id) == originals.dropLast().map(\.id))
+    }
+
     @Test func oversizedCopyKeepsOlderEntriesThatFitBesideAPinnedItem() throws {
         let fixture = try Fixture()
         defer { fixture.cleanUp() }

@@ -174,12 +174,24 @@ final class ClipboardHistory {
         if isPreviewVisible { sample() }
     }
 
-    func canPin(_ row: Row) -> Bool {
+    enum PinAvailability {
+        case available, atCapacity, unavailable
+    }
+
+    func pinAvailability(for row: Row) -> PinAvailability {
         switch row {
-        case .recorded:
-            return true
+        case .recorded(let entry):
+            // Retained items already fit in the history budget, including when unpinned.
+            return entries.contains { $0.id == entry.id } ? .available : .unavailable
         case .current(let snapshot):
-            return isRecording && snapshot.contents != .empty && snapshot.contents.byteCount <= ClipboardHistoryStore.maxPayloadBytes
+            let bytes = snapshot.contents.byteCount
+            guard isRecording, snapshot.contents != .empty, bytes <= ClipboardHistoryStore.maxPayloadBytes else {
+                return .unavailable
+            }
+            let pins = entries.filter(\.isPinned)
+            let usedBytes = pins.reduce(0) { $0 + $1.contents.byteCount }
+            return pins.count < ClipboardHistoryStore.maxEntries && bytes <= ClipboardHistoryStore.maxPayloadBytes - usedBytes
+                ? .available : .atCapacity
         }
     }
 
@@ -188,21 +200,18 @@ final class ClipboardHistory {
         case .recorded(let target):
             guard let index = entries.firstIndex(where: { $0.id == target.id }) else { return }
             entries[index].isPinned.toggle()
-            entries = retainedEntries()
-            persist()
-            scheduleExpiration()
         case .current(let snapshot):
-            guard canPin(row) else { return }
+            guard isCurrent(snapshot), pinAvailability(for: row) == .available else { return }
             if let index = entries.firstIndex(where: { $0.contents == snapshot.contents }) {
-                entries[index].isPinned.toggle()
+                entries[index].isPinned = true
             } else {
                 entries.insert(Entry(copiedAt: snapshot.copiedAt, contents: snapshot.contents, isPinned: true), at: 0)
             }
             recordedChangeCount = snapshot.changeCount
-            entries = retainedEntries()
-            persist()
-            scheduleExpiration()
         }
+        entries = retainedEntries()
+        persist()
+        scheduleExpiration()
     }
 
     func canDelete(_ row: Row) -> Bool {

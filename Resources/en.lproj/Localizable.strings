@@ -350,6 +350,7 @@
 "已釘選" = "Pinned";
 "釘選" = "Pin";
 "取消釘選" = "Unpin";
+"釘選空間已滿，請先取消其他項目的釘選。" = "Pinned history is full. Unpin other items to make room.";
 "刪除" = "Delete";
 
 "無顏色" = "None";

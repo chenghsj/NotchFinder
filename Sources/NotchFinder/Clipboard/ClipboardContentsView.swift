@@ -172,14 +172,16 @@ struct ClipboardContentsView: View {
                         .disabled(!destination.isAvailable)
                 }
                 Button(L10n.text("複製")) { clipboardPaste.copy(row) }
-                if history.canPin(row) || history.canDelete(row) {
+                let pin = history.pinAvailability(for: row)
+                if pin != .unavailable || history.canDelete(row) {
                     Divider()
                 }
-                if history.canPin(row) {
+                if pin != .unavailable {
                     Button(row.isPinned ? L10n.text("取消釘選") : L10n.text("釘選"),
                            systemImage: row.isPinned ? "pin.slash" : "pin") {
                         history.togglePin(row)
                     }
+                    .disabled(pin == .atCapacity)
                 }
                 if history.canDelete(row) {
                     Button(L10n.text("刪除"), systemImage: "trash", role: .destructive) {
@@ -249,13 +251,15 @@ struct ClipboardContentsView: View {
     }
 
     private func previewActions(for row: ClipboardHistory.Row) -> some View {
-        VStack(alignment: .trailing, spacing: 5) {
+        let pin = history.pinAvailability(for: row)
+        return VStack(alignment: .trailing, spacing: 5) {
             HStack(spacing: 8) {
-                if history.canPin(row) {
+                if pin != .unavailable {
                     let pinTitle = row.isPinned ? L10n.text("取消釘選") : L10n.text("釘選")
                     Button(pinTitle, systemImage: row.isPinned ? "pin.slash" : "pin") {
                         history.togglePin(row)
                     }
+                    .disabled(pin == .atCapacity)
                     .labelStyle(.iconOnly)
                     .help(pinTitle)
                 }
@@ -289,6 +293,10 @@ struct ClipboardContentsView: View {
             }
             .buttonStyle(.bordered)
 
+            if pin == .atCapacity {
+                Text(L10n.text("釘選空間已滿，請先取消其他項目的釘選。"))
+                    .foregroundStyle(.secondary)
+            }
             if let feedback = clipboardPaste.feedback(for: row.id)?.message {
                 Text(feedback)
                     .foregroundStyle(.secondary)
