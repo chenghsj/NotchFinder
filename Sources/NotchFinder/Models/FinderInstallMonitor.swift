@@ -59,29 +59,58 @@ final class FinderInstallMonitor {
 
     func start() {
         guard mouseMonitor == nil else { return }
-        mouseMonitor = NSEvent.addGlobalMonitorForEvents(matching: .leftMouseDown) { [weak self] _ in
-            self?.trackMouseDown()
+        mouseMonitor = NSEvent.addGlobalMonitorForEvents(matching: .leftMouseDown) { [weak self] event in
+            self?.trackMouseDown(event)
         }
     }
 
-    private func trackMouseDown() {
+    // The clicked Finder window can still be behind another active app at mouse-down.
+    static func mouseDownBelongsToFinder(_ event: NSEvent, windowOwner: (CGWindowID) -> pid_t? = ownerPID) -> Bool? {
+        let cgEvent = event.cgEvent
+        // AppKit may address the global event copy to this monitor's own process.
+        if let rawPID = cgEvent?.getIntegerValueField(.eventTargetUnixProcessID),
+           let pid = pid_t(exactly: rawPID), pid > 0, pid != ProcessInfo.processInfo.processIdentifier {
+            return NSRunningApplication(processIdentifier: pid)?.bundleIdentifier == "com.apple.finder"
+        }
+        let windows = [cgEvent?.getIntegerValueField(.mouseEventWindowUnderMousePointerThatCanHandleThisEvent),
+                       cgEvent?.getIntegerValueField(.mouseEventWindowUnderMousePointer), Int64(event.windowNumber)]
+        var checked = Set<CGWindowID>()
+        for number in windows.compactMap({ $0 }) where number > 0 {
+            if let id = CGWindowID(exactly: number), checked.insert(id).inserted, let pid = windowOwner(id) {
+                return NSRunningApplication(processIdentifier: pid)?.bundleIdentifier == "com.apple.finder"
+            }
+        }
+        return nil
+    }
+
+    private nonisolated static func ownerPID(for window: CGWindowID) -> pid_t? {
+        let info = CGWindowListCopyWindowInfo(.optionIncludingWindow, window) as? [[String: Any]]
+        return info?.first?[kCGWindowOwnerPID as String] as? pid_t
+    }
+
+    private static var finderIsActive: Bool {
+        NSWorkspace.shared.frontmostApplication?.bundleIdentifier == "com.apple.finder"
+    }
+
+    private func trackMouseDown(_ event: NSEvent) {
         dragTracking?.cancel()
+        let finderTarget = Self.mouseDownBelongsToFinder(event)
+        guard finderTarget ?? Self.finderIsActive else { return }
         dragChangeCount = NSPasteboard(name: .drag).changeCount
         dragTracking = Task { [weak self] in
             while !Task.isCancelled, NSEvent.pressedMouseButtons & 1 != 0 {
-                self?.sampleDrag()
+                self?.sampleDrag(confirmedFinderTarget: finderTarget == true)
                 try? await Task.sleep(for: .milliseconds(30))
             }
         }
     }
 
-    private func sampleDrag() {
+    private func sampleDrag(confirmedFinderTarget: Bool) {
         let board = NSPasteboard(name: .drag)
         let count = board.changeCount
         guard count != dragChangeCount else { return }
         dragChangeCount = count
-        guard NSWorkspace.shared.frontmostApplication?.bundleIdentifier == "com.apple.finder",
-              let urls = FileDropRegion.urls(from: board) else { return }
+        guard confirmedFinderTarget || Self.finderIsActive, let urls = FileDropRegion.urls(from: board) else { return }
         // A later drag of the same name supersedes an earlier, possibly cancelled install.
         for url in urls {
             let target = applications.appendingPathComponent(url.lastPathComponent, isDirectory: true)

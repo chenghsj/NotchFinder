@@ -39,6 +39,31 @@ struct FinderAppCopyTests {
         }
     }
 
+    @Test @MainActor func dragMonitoringFollowsTheMouseDownRecipient() throws {
+        let finder = try #require(NSRunningApplication.runningApplications(withBundleIdentifier: "com.apple.finder").first)
+        let event = try #require(CGEvent(mouseEventSource: nil, mouseType: .leftMouseDown,
+                                         mouseCursorPosition: .zero, mouseButton: .left))
+        for (pid, expected) in [(finder.processIdentifier, true), (pid_t.max, false)] {
+            event.setIntegerValueField(.eventTargetUnixProcessID, value: Int64(pid))
+            let mouseDown = try #require(NSEvent(cgEvent: event))
+            #expect(FinderInstallMonitor.mouseDownBelongsToFinder(mouseDown) == expected)
+        }
+    }
+
+    @Test @MainActor func globalMouseDownDeliveredToThisProcessUsesTheClickedWindow() throws {
+        let finder = try #require(NSRunningApplication.runningApplications(withBundleIdentifier: "com.apple.finder").first)
+        let event = try #require(CGEvent(mouseEventSource: nil, mouseType: .leftMouseDown,
+                                         mouseCursorPosition: .zero, mouseButton: .left))
+        event.setIntegerValueField(.eventTargetUnixProcessID, value: Int64(ProcessInfo.processInfo.processIdentifier))
+        event.setIntegerValueField(.mouseEventWindowUnderMousePointerThatCanHandleThisEvent, value: 21)
+        event.setIntegerValueField(.mouseEventWindowUnderMousePointer, value: 42)
+        let mouseDown = try #require(NSEvent(cgEvent: event))
+        for (owner, expected) in [(finder.processIdentifier, true), (ProcessInfo.processInfo.processIdentifier, false)] {
+            let result = FinderInstallMonitor.mouseDownBelongsToFinder(mouseDown) { $0 == 42 ? owner : nil }
+            #expect(result == expected)
+        }
+    }
+
     @Test func cleanupRequiresANewCompleteIndependentCopyOfTheDraggedBundle() throws {
         let fixture = try Fixture()
         let files = fixture.files
