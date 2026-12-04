@@ -103,6 +103,42 @@ struct TagMenuLabel: View {
     }
 }
 
+/// Show tags from the listing immediately, then confirm the captured selection against disk.
+struct FileTagSelectionReader<Content: View>: View {
+    let browser: FileBrowser
+    let targets: [URL]
+    let listed: [FileEntry]
+    @ViewBuilder let content: (FileBrowser.TagSelection) -> Content
+
+    private struct Request: Equatable {
+        let targets: [URL]
+        let catalog: [FileTag]
+        let contentsReadGeneration: UInt64
+    }
+
+    @State private var verified: (request: Request, selection: FileBrowser.TagSelection)?
+
+    var body: some View {
+        let catalog = browser.sidebar.allTags
+        let request = Request(targets: targets, catalog: catalog, contentsReadGeneration: browser.contentsReadGeneration)
+        let selection: FileBrowser.TagSelection
+        if let verified, verified.request == request {
+            selection = verified.selection
+        } else {
+            var groups = listed.map(\.tags)
+            // A target without a row (such as the inspected folder itself) has no known common tags yet.
+            if listed.count < targets.count { groups.append([]) }
+            selection = FileBrowser.TagSelection(tagsByItem: groups, catalog: catalog)
+        }
+        return content(selection)
+            .task(id: request) {
+                guard let selection = try? await FileBrowser.TagSelection.read(for: targets, catalog: catalog),
+                      !Task.isCancelled else { return }
+                verified = (request, selection)
+            }
+    }
+}
+
 struct FileTagToggleButtons: View {
     let selection: FileBrowser.TagSelection
     let toggle: (FileTag) -> Void

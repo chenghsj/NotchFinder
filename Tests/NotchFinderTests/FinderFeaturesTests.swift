@@ -31,12 +31,12 @@ struct FinderFeaturesTests {
 
         // 2. Finder Tags toggle + clear + Undo/Redo
         #expect(await history.perform { try LocalFileOperations.toggleTag("Work", on: [original, duplicateURL]) } == nil)
-        #expect(LocalFileOperations.tags(for: [original, duplicateURL]).common == ["Work"])
+        #expect(try await FileBrowser.TagSelection.read(for: [original, duplicateURL]).common == ["Work"])
         #expect(await history.perform { try LocalFileOperations.clearTags(on: [original]) } == nil)
-        #expect(LocalFileOperations.tags(for: [original]).any.isEmpty)
-        #expect(LocalFileOperations.tags(for: [duplicateURL]).common == ["Work"])
+        #expect(try await FileBrowser.TagSelection.read(for: [original]).any.isEmpty)
+        #expect(try await FileBrowser.TagSelection.read(for: [duplicateURL]).common == ["Work"])
         #expect(await history.replay(.undo) == nil)
-        #expect(LocalFileOperations.tags(for: [original, duplicateURL]).common == ["Work"])
+        #expect(try await FileBrowser.TagSelection.read(for: [original, duplicateURL]).common == ["Work"])
 
         // 3. Trash origin tracking + Put Back + Undo/Redo
         let trashedDuplicate = try isolatedTrash.move(duplicateURL)
@@ -393,10 +393,10 @@ struct FinderFeaturesTests {
         #expect(directory == [next.directory])
         next.toggleTag(FileTag(name: "Folder", color: .blue), on: directory)
         try await waitUntil { !next.isUpdatingFiles }
-        #expect(next.availableTags(for: directory).common == ["Folder"])
+        #expect(try await FileBrowser.TagSelection.read(for: directory, catalog: next.sidebar.allTags).common == ["Folder"])
         next.clearTags(on: directory)
         try await waitUntil { !next.isUpdatingFiles }
-        #expect(next.availableTags(for: directory).applied.isEmpty)
+        #expect(try await FileBrowser.TagSelection.read(for: directory, catalog: next.sidebar.allTags).applied.isEmpty)
         #expect(FinderTags.readFileTags(at: keep).map(\.name) == ["Work"])
     }
 

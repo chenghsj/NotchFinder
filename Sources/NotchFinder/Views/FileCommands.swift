@@ -72,19 +72,21 @@ struct FileCommands: View {
     }
 
     private var tagsMenu: some View {
-        let targets = browser.urls(for: items)
-        let tags = browser.availableTags(for: targets)
-        return Menu(L10n.text("標籤")) {
-            FileTagToggleButtons(selection: tags) { browser.toggleTag($0, on: targets) }
-            if !tags.menu.isEmpty {
-                Divider()
-            }
-            Button(L10n.text("新增標籤…")) {
-                browser.beginEditing(.createTag(items))
-            }
-            if !tags.applied.isEmpty {
-                Button(L10n.text("清除標籤"), role: .destructive) {
-                    browser.clearTags(on: targets)
+        let listed = browser.entries(matching: items)
+        let targets = listed.map(\.url)
+        return FileTagSelectionReader(browser: browser, targets: targets, listed: listed) { tags in
+            Menu(L10n.text("標籤")) {
+                FileTagToggleButtons(selection: tags) { browser.toggleTag($0, on: targets) }
+                if !tags.menu.isEmpty {
+                    Divider()
+                }
+                Button(L10n.text("新增標籤…")) {
+                    browser.beginEditing(.createTag(items))
+                }
+                if !tags.applied.isEmpty {
+                    Button(L10n.text("清除標籤"), role: .destructive) {
+                        browser.clearTags(on: targets)
+                    }
                 }
             }
         }

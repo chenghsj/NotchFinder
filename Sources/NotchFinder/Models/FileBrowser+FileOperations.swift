@@ -87,20 +87,41 @@ extension FileBrowser {
 
     // MARK: - Finder Tags
 
-    struct TagSelection {
+    struct TagSelection: Equatable, Sendable {
         let menu: [FileTag]
         let applied: [FileTag]
         let common: Set<String>
         let any: Set<String>
-    }
 
-    func availableTags(for targets: [URL]) -> TagSelection {
-        let fallbackColors = sidebar.tagColorsByName
-        let state = LocalFileOperations.tags(for: targets, fallbackColors: fallbackColors)
-        let applied = state.ordered.map { FileTag(name: $0.name, color: fallbackColors[$0.name] ?? $0.color) }
-        var seen: Set<String> = []
-        let menu = (sidebar.allTags + applied).filter { seen.insert($0.name).inserted }
-        return TagSelection(menu: menu, applied: applied, common: state.common, any: state.any)
+        init(tagsByItem: [[FileTag]], catalog: [FileTag]) {
+            let colors = Dictionary(uniqueKeysWithValues: catalog.map { ($0.name, $0.color) })
+            var seen: Set<String> = []
+            var intersection: Set<String>?
+            var applied: [FileTag] = []
+            for tags in tagsByItem {
+                let names = Set(tags.map(\.name))
+                intersection = intersection?.intersection(names) ?? names
+                for tag in tags where seen.insert(tag.name).inserted {
+                    applied.append(FileTag(name: tag.name, color: colors[tag.name] ?? tag.color))
+                }
+            }
+            self.applied = applied
+            common = intersection ?? []
+            any = seen
+            menu = catalog + applied.filter { colors[$0.name] == nil }
+        }
+
+        static func read(for targets: [URL], catalog: [FileTag] = []) async throws -> Self {
+            let worker = Task.detached(priority: .userInitiated) {
+                let colors = Dictionary(uniqueKeysWithValues: catalog.map { ($0.name, $0.color) })
+                let tags = try targets.map { url in
+                    try Task.checkCancellation()
+                    return FinderTags.readFileTags(at: url, fallbackColors: colors)
+                }
+                return Self(tagsByItem: tags, catalog: catalog)
+            }
+            return try await withTaskCancellationHandler { try await worker.value } onCancel: { worker.cancel() }
+        }
     }
 
     func toggleTag(_ tag: FileTag, on targets: [URL]) {

@@ -110,6 +110,7 @@ final class FileBrowser {
     private(set) var fileIconsEnabled = false
     private(set) var showsHidden: Bool
     private(set) var editing: BrowserEdit?
+    private(set) var contentsReadGeneration: UInt64 = 0
     var inspectedItems: InfoRequest?
     var isUpdatingFiles: Bool { fileHistory.isRunning }
     @ObservationIgnored var onDirectoryChange: (() -> Void)?
@@ -661,6 +662,7 @@ final class FileBrowser {
         case .root(let result):
             switch result {
             case .success(let files):
+                contentsReadGeneration &+= 1
                 let resolved = resolveTagColors(files)
                 if entries != resolved { entries = resolved }
                 readError = nil
@@ -675,6 +677,7 @@ final class FileBrowser {
         case .folder(let folder, let result):
             switch result {
             case .success(let children):
+                contentsReadGeneration &+= 1
                 expandedFolders[folder] = resolveTagColors(children)
             case .failure(let error):
                 expandedFolders[folder] = nil

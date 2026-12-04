@@ -134,9 +134,12 @@ enum FileIconCache {
     }
 
     static func loadIcon(forURL url: URL, fallbackColors: [String: FinderTagColor] = [:], scale: CGFloat) async -> NSImage {
-        let values = try? url.resourceValues(forKeys: [.isDirectoryKey, .isPackageKey])
-        let isFolder = values?.isDirectory == true && values?.isPackage != true
-        if isFolder, let tagColor = FinderTags.folderColor(for: url, fallbackColors: fallbackColors) {
+        let (isFolder, color) = await Task.detached(priority: .userInitiated) {
+            let values = try? url.resourceValues(forKeys: [.isDirectoryKey, .isPackageKey])
+            let folder = values?.isDirectory == true && values?.isPackage != true
+            return (folder, folder ? FinderTags.folderColor(for: url, fallbackColors: fallbackColors) : nil)
+        }.value
+        if let tagColor = color {
             let loaded = await loadColoredFolderIcon(at: url, color: tagColor, scale: scale)
             if !Task.isCancelled {
                 latestByPath.setObject(PathEntry(color: tagColor, image: loaded), forKey: url.path as NSString)
@@ -285,7 +288,7 @@ enum FileIconCache {
     }
 
     private static func loadColoredFolderIcon(at url: URL, color: FinderTagColor, scale: CGFloat) async -> NSImage {
-        let diskColor = FinderTags.folderColor(for: url)
+        let diskColor = await Task.detached(priority: .userInitiated) { FinderTags.folderColor(for: url) }.value
         if diskColor == color {
             let request = QLThumbnailGenerator.Request(
                 fileAt: url,

@@ -23,8 +23,16 @@ struct FileInfoView: View {
     }
 
     var body: some View {
-        let _ = browser.isUpdatingFiles
-        let tags = browser.showsTrash ? nil : browser.availableTags(for: urls)
+        if browser.showsTrash {
+            contents(tags: nil)
+        } else {
+            FileTagSelectionReader(browser: browser, targets: urls, listed: browser.entries(matching: Set(urls))) { tags in
+                contents(tags: tags)
+            }
+        }
+    }
+
+    private func contents(tags: FileBrowser.TagSelection?) -> some View {
         VStack(alignment: .leading, spacing: 14) {
             header
             Divider()
@@ -112,7 +120,7 @@ struct FileInfoView: View {
     @ViewBuilder
     private var iconView: some View {
         if urls.count == 1, let first = urls.first {
-            let icon = headerIcon ?? FileIconCache.synchronousIcon(for: first, fallbackColors: browser.sidebar.tagColorsByName)
+            let icon = headerIcon ?? NSWorkspace.shared.icon(forFile: first.path)
             Image(nsImage: icon)
                 .resizable()
                 .scaledToFit()

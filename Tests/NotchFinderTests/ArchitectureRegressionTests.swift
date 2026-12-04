@@ -1601,6 +1601,36 @@ struct ArchitectureRegressionTests {
         }
     }
 
+    @Test @available(macOS 14.4, *)
+    func fileTagMenuShowsListedTagsThenReconcilesExternalEdits() async throws {
+        let fixture = try TestWorkspace()
+        defer { fixture.cleanUp() }
+        let files = ["One.txt", "Two.txt"].map { fixture.directory.appending(path: $0) }
+        let shared = FileTag(name: "Shared", color: .red)
+        let added = FileTag(name: "External", color: .blue)
+        for url in files {
+            try Data().write(to: url)
+            try FinderTags.writeFileTags([shared], to: url)
+        }
+        let browser = FileBrowser(initialDirectory: fixture.directory, settings: NotchSettings(defaults: fixture.defaults))
+        browser.reload()
+        try await waitUntil { browser.entries.count == 2 }
+        try FinderTags.writeFileTags([added], to: files[0])
+
+        let menu = NSHostingMenu(rootView: FileCommands(browser: browser, items: Set(browser.entries.map(\.id)), cleanupInstaller: false))
+        let tags = try #require(menu.item(withTitle: L10n.text("標籤"))?.submenu)
+        #expect(tags.item(withTitle: "✓ Shared") != nil)
+        try await waitUntil {
+            tags.item(withTitle: "– Shared") != nil && tags.item(withTitle: "– External") != nil
+        }
+        // The on-disk tags can return to the original listing while the menu is open.
+        try FinderTags.writeFileTags([shared], to: files[0])
+        browser.reload()
+        try await waitUntil {
+            !browser.isLoading && tags.item(withTitle: "✓ Shared") != nil && tags.item(withTitle: "– External") == nil
+        }
+    }
+
     @Test func listingSelectionUsesVisibleSortedRows() async throws {
         let fixture = try TestWorkspace()
         defer { fixture.cleanUp() }

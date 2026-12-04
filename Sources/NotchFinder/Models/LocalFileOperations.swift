@@ -209,21 +209,6 @@ enum LocalFileOperations {
         }
     }
 
-    static func tags(for items: [URL], fallbackColors: [String: FinderTagColor] = [:]) -> (common: Set<String>, any: Set<String>, ordered: [FileTag]) {
-        var common: Set<String>?
-        var any: Set<String> = []
-        var ordered: [FileTag] = []
-        for item in items {
-            let itemTags = FinderTags.readFileTags(at: item, fallbackColors: fallbackColors)
-            for tag in itemTags where any.insert(tag.name).inserted {
-                ordered.append(tag)
-            }
-            let itemSet = Set(itemTags.map(\.name))
-            common = common.map { $0.intersection(itemSet) } ?? itemSet
-        }
-        return (common ?? [], any, ordered)
-    }
-
     private static func tagTargets(_ items: [URL]) -> [URL] {
         items.filter { $0.isFileURL && $0.path.hasPrefix("/") }
     }
