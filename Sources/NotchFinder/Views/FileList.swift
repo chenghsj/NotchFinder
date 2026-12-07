@@ -200,7 +200,7 @@ struct FileList: View {
             case .tag: "無法讀取標籤結果"
             }
             message(L10n.text(title), detail: error, symbol: "exclamationmark.circle")
-        } else if browser.isLoading {
+        } else if browser.isLoading || browser.isFiltering {
             let title = switch browser.destination {
             case .folder: "正在讀取資料夾"
             case .recentItems: "正在讀取最近項目"

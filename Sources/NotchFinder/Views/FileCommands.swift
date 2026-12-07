@@ -76,14 +76,16 @@ struct FileCommands: View {
         let targets = listed.map(\.url)
         return FileTagSelectionReader(browser: browser, targets: targets, listed: listed) { tags in
             Menu(L10n.text("標籤")) {
-                FileTagToggleButtons(selection: tags) { browser.toggleTag($0, on: targets) }
-                if !tags.menu.isEmpty {
-                    Divider()
+                if let tags {
+                    FileTagToggleButtons(selection: tags) { browser.setTag($0, applied: $1, on: targets) }
+                    if !tags.menu.isEmpty { Divider() }
+                } else {
+                    Text(L10n.text("載入中…"))
                 }
                 Button(L10n.text("新增標籤…")) {
                     browser.beginEditing(.createTag(items))
                 }
-                if !tags.applied.isEmpty {
+                if let tags, !tags.applied.isEmpty {
                     Button(L10n.text("清除標籤"), role: .destructive) {
                         browser.clearTags(on: targets)
                     }

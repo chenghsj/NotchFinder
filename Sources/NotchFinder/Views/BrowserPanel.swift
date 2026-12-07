@@ -18,7 +18,7 @@ private struct FileStatusText: View {
 
     private var message: String {
         if browser.isUpdatingFiles { return L10n.text("正在處理檔案…") }
-        if browser.isLoading { return L10n.text("正在讀取…") }
+        if browser.isLoading || browser.isFiltering { return L10n.text("正在讀取…") }
         let locale = L10n.locale
         let selectedCount = browser.selection.count
         return selectedCount > 0

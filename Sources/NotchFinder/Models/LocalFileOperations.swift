@@ -228,31 +228,6 @@ enum LocalFileOperations {
         }
     }
 
-    static func toggleTag(_ tag: FileTag, on items: [URL], fallbackColors: [String: FinderTagColor] = [:]) throws -> [FileReversal] {
-        let targets = tagTargets(items)
-        guard !targets.isEmpty else { return [] }
-        let removesTag = targets.allSatisfy { url in
-            FinderTags.readFileTags(at: url, fallbackColors: fallbackColors).contains { $0.name == tag.name }
-        }
-        return try perform(targets, verb: L10n.text("設定標籤")) { item in
-            var current = FinderTags.readFileTags(at: item, fallbackColors: fallbackColors)
-            if removesTag {
-                guard current.contains(where: { $0.name == tag.name }) else { return nil }
-                current.removeAll { $0.name == tag.name }
-            } else if let existingIndex = current.firstIndex(where: { $0.name == tag.name }) {
-                guard current[existingIndex].color != tag.color else { return nil }
-                current[existingIndex].color = tag.color
-            } else {
-                current.append(tag)
-            }
-            return try .setTags(current, on: item)
-        }
-    }
-
-    static func toggleTag(_ tag: String, on items: [URL]) throws -> [FileReversal] {
-        try toggleTag(FileTag(name: tag, color: .inferred(from: tag)), on: items)
-    }
-
     static func removeTag(named name: String, from items: [URL], fallbackColors: [String: FinderTagColor] = [:]) throws -> [FileReversal] {
         return try perform(tagTargets(items), verb: L10n.text("移除標籤")) { item in
             var current = FinderTags.readFileTags(at: item, fallbackColors: fallbackColors)
@@ -285,11 +260,15 @@ enum LocalFileOperations {
 
     static func putBack(_ items: [URL], from trashDirectory: URL, location: FileTrash = .current) throws -> [FileReversal] {
         let standardizedTrash = trashDirectory.standardizedFileURL.path
+        let origins = location.originIndex()
+        var restored: [FileTrash.OriginKeys] = []
+        defer { location.forgetOrigins(restored, matching: origins) }
         return try perform(topLevelSources(items), verb: L10n.text("放回原處")) { source in
             guard source.deletingLastPathComponent().standardizedFileURL.path == standardizedTrash else {
                 throw Failure(L10n.text("找不到「%@」原本的位置", source.lastPathComponent))
             }
-            guard let destination = location.originalURL(for: source) else {
+            guard let keys = FileTrash.originKeys(for: source),
+                  let destination = origins.originalURL(for: source, keys: keys) else {
                 throw Failure(L10n.text("找不到「%@」原本的位置", source.lastPathComponent))
             }
             let parent = destination.deletingLastPathComponent()
@@ -297,7 +276,9 @@ enum LocalFileOperations {
             guard FileManager.default.fileExists(atPath: parent.path, isDirectory: &isDirectory), isDirectory.boolValue else {
                 throw Failure(L10n.text("原來的資料夾「%@」已不存在", parent.lastPathComponent))
             }
-            return try .putBack(source, to: destination, location: location)
+            let reversal = try FileReversal.putBack(source, to: destination, location: location)
+            restored.append(keys)
+            return reversal
         }
     }
 
@@ -370,6 +351,10 @@ enum LocalFileOperations {
 
         let archive = try ZipArchive.create(in: folder, names: sources.map(\.lastPathComponent))
         return [.removeNewItem(archive)]
+    }
+
+    static func extractArchive(_ archive: URL, trashLocation: FileTrash = .current) throws -> ArchiveExtraction.Outcome {
+        try ArchiveExtraction.extract(archive, trashLocation: trashLocation)
     }
 
     static func trash(_ items: [URL]) throws -> [FileReversal] {

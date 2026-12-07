@@ -7,12 +7,14 @@ final class FileOperationHistory {
     enum Completion {
         case files(String?)
         case installed(from: FileBrowser.Destination, into: URL, warning: String?)
+        case extracted(from: FileBrowser.Destination, items: [URL], message: String?)
         case finderCleanup(String?)
         case emptiedTrash(String?, TrashRemovalRequest?)
 
         var message: String? {
             switch self {
-            case .files(let message), .installed(_, _, let message), .finderCleanup(let message), .emptiedTrash(let message, _): message
+            case .files(let message), .installed(_, _, let message), .extracted(_, _, let message),
+                 .finderCleanup(let message), .emptiedTrash(let message, _): message
             }
         }
     }
@@ -102,6 +104,9 @@ final class FileOperationHistory {
         }
         if case .installed(let source, let applications, _) = result {
             origin.revealAfterInstall(from: source, into: applications)
+        }
+        if case .extracted(let source, let items, _) = result {
+            origin.revealAfterExtraction(from: source, items: items)
         }
         if let result {
             if let deliver { deliver(result) }

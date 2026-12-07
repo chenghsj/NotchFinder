@@ -106,6 +106,11 @@ final class BrowserContentRefresh {
 
     func reload(quietly: Bool = false) {
         cancelReads()
+        readRoot(quietly: quietly, refreshingExpandedFolders: nil)
+    }
+
+    // A full reload refreshes every surviving expansion. An event supplies just its affected folders.
+    private func readRoot(quietly: Bool, refreshingExpandedFolders folders: Set<URL>?) {
         let target = destination
         let includeHidden = includeHidden
         let liveSearch = active ? target.spotlightSearch : nil
@@ -121,18 +126,25 @@ final class BrowserContentRefresh {
             do {
                 try Task.checkCancellation()
                 if let liveSearch {
+                    var firstSnapshot = true
                     for try await files in source.searchUpdates(liveSearch, includeHidden) {
                         try Task.checkCancellation()
-                        self?.applyRoot(.success(files))
+                        guard let self else { return }
+                        // FSEvents owns subsequent changes inside watched directories. A new
+                        // subscription still catches up after a manual reload or a paused tab.
+                        let refresh = firstSnapshot ? folders : expandedFolders.subtracting(watchedFolders)
+                        applyRoot(files, refreshingExpandedFolders: refresh)
+                        firstSnapshot = false
                     }
                 } else {
                     let files = try await source.read(target, includeHidden)
                     try Task.checkCancellation()
-                    self?.applyRoot(.success(files))
+                    self?.applyRoot(files, refreshingExpandedFolders: folders)
                 }
             } catch {
                 guard !Task.isCancelled else { return }
-                self?.applyRoot(.failure(error))
+                self?.hasLoaded = false
+                self?.deliver(.root(.failure(error)))
             }
         }
     }
@@ -163,16 +175,12 @@ final class BrowserContentRefresh {
         if !loadingFolders.isEmpty { loadingFolders.removeAll() }
     }
 
-    private func applyRoot(_ result: Result<[FileEntry], Error>) {
-        switch result {
-        case .success:
-            hasLoaded = true
-            deliver(.root(result))
-            for folder in expandedFolders { readExpandedFolder(folder) }
-        case .failure:
-            hasLoaded = false
-            deliver(.root(result))
-        }
+    private func applyRoot(_ files: [FileEntry], refreshingExpandedFolders folders: Set<URL>?) {
+        hasLoaded = true
+        deliver(.root(.success(files)))
+        // Delivering the root prunes folders that have been removed or collapsed.
+        let retained = folders.map { expandedFolders.intersection($0) } ?? expandedFolders
+        for folder in retained { readExpandedFolder(folder) }
     }
 
     private func readExpandedFolder(_ folder: URL) {
@@ -228,21 +236,29 @@ final class BrowserContentRefresh {
         pendingFolders.removeAll()
     }
 
-    private func receiveFolderChanges(_ paths: [String], rescan: Bool) {
+    func receiveFolderChanges(_ paths: [String], rescan: Bool) {
         if rescan {
-            pendingFolders.formUnion(watchedFolders)
+            pendingFolders.formUnion(watchedFolders.union(expandedFolders))
         } else {
-            var affected: Set<String> = []
-            for path in paths {
-                affected.insert(path)
-                affected.insert((path as NSString).deletingLastPathComponent)
+            let changed = Set(paths)
+            let parents = Set(changed.map { ($0 as NSString).deletingLastPathComponent })
+            func isAffected(_ path: String) -> Bool {
+                if parents.contains(path) { return true }
+                // Replacing a directory can change its entire expanded subtree in a single event.
+                var ancestor = path
+                while !ancestor.isEmpty {
+                    if changed.contains(ancestor) { return true }
+                    if ancestor == "/" { break }
+                    ancestor = (ancestor as NSString).deletingLastPathComponent
+                }
+                return false
             }
             for folder in watchedFolders.union(expandedFolders) {
                 let path = folder.resolvingSymlinksInPath().path
                 // FSEvents can report the /private path of macOS system folders.
                 let privatePath = "/private" + path
-                if affected.contains(path) ||
-                    (affected.contains(privatePath) &&
+                if isAffected(path) ||
+                    (isAffected(privatePath) &&
                      URL(fileURLWithPath: privatePath, isDirectory: true).resolvingSymlinksInPath().path == path) {
                     pendingFolders.insert(folder)
                 }
@@ -261,7 +277,7 @@ final class BrowserContentRefresh {
             let folders = pendingFolders
             pendingFolders.removeAll()
             if case .folder(let root) = destination, folders.contains(root) {
-                reload(quietly: true)
+                readRoot(quietly: true, refreshingExpandedFolders: folders)
             } else {
                 for folder in folders.intersection(expandedFolders) { readExpandedFolder(folder) }
             }

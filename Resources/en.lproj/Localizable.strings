@@ -216,6 +216,8 @@
 "請選擇同一個資料夾內的項目來壓縮" = "Choose items from the same folder to compress them together.";
 "無法壓縮項目" = "Could not compress the items.";
 "無法壓縮項目：%@" = "Could not compress the items: %@";
+"無法解壓縮「%@」" = "Couldn’t expand “%@”.";
+"無法解壓縮「%@」：%@" = "Couldn’t expand “%@”: %@";
 "複製項目" = "Copy Items";
 "襯線" = "Serif";
 "視覺風格" = "Visual Style";

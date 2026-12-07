@@ -42,8 +42,8 @@ final class ClipboardHistory {
         }
     }
 
-    enum Row: Identifiable {
-        enum ID: Hashable {
+    enum Row: Identifiable, Sendable {
+        enum ID: Hashable, Sendable {
             case current(Int), recorded(UUID)
 
             var cacheKey: String {

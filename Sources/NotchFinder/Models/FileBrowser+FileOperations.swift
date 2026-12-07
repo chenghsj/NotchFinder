@@ -124,9 +124,13 @@ extension FileBrowser {
         }
     }
 
-    func toggleTag(_ tag: FileTag, on targets: [URL]) {
-        let fallbackColors = sidebar.tagColorsByName
-        updateFiles { try LocalFileOperations.toggleTag(tag, on: targets, fallbackColors: fallbackColors) }
+    func setTag(_ tag: FileTag, applied: Bool, on targets: [URL]) {
+        if applied {
+            let colors = sidebar.tagColorsByName
+            updateFiles { try LocalFileOperations.addTag(tag, to: targets, fallbackColors: colors) }
+        } else {
+            removeTag(named: tag.name, from: targets)
+        }
     }
 
     func removeTag(named name: String, from targets: [URL]) {
@@ -273,6 +277,55 @@ extension FileBrowser {
         updateFiles { try LocalFileOperations.compress(chosen) }
     }
 
+    func extractArchives(_ archives: [FileEntry]) {
+        guard !archives.isEmpty else { return }
+        let origin = destination
+        let trashLocation = self.trashLocation
+        let targets = archives.map { (url: $0.url, name: $0.name) }
+        runFileOperation { [weak self, fileHistory] in
+            let batch = await Task.detached(priority: .userInitiated) {
+                var extractedURLs: [URL] = []
+                var reversals: [FileReversal] = []
+                var externalArchives: [(url: URL, name: String)] = []
+                var errors: [String] = []
+
+                for target in targets {
+                    do {
+                        switch try LocalFileOperations.extractArchive(target.url, trashLocation: trashLocation) {
+                        case .extracted(let published, let reversal):
+                            extractedURLs.append(published)
+                            reversals.append(reversal)
+                        case .requiresExternalApplication:
+                            externalArchives.append(target)
+                        }
+                    } catch let error as LocalFileOperations.Failure {
+                        reversals.append(contentsOf: error.reversals)
+                        errors.append(error.localizedDescription)
+                    } catch {
+                        errors.append(L10n.text("無法解壓縮「%@」：%@", target.name, error.localizedDescription))
+                    }
+                }
+                return (
+                    extractedURLs: extractedURLs,
+                    reversals: reversals,
+                    externalArchives: externalArchives,
+                    errors: errors
+                )
+            }.value
+
+            fileHistory.record(batch.reversals)
+            var errors = batch.errors
+            for external in batch.externalArchives {
+                let opened = self?.openExternalURL(external.url) ?? NSWorkspace.shared.open(external.url)
+                if !opened {
+                    errors.append(L10n.text("無法開啟「%@」", String(describing: external.name)))
+                }
+            }
+            let message = errors.isEmpty ? nil : errors.joined(separator: "\n")
+            return .extracted(from: origin, items: batch.extractedURLs, message: message)
+        }
+    }
+
     func duplicateItems(_ items: Set<URL>) {
         guard !showsTrash else { return }
         let chosen = urls(for: items)
@@ -290,7 +343,9 @@ extension FileBrowser {
     func canPutBack(_ items: Set<URL>, location: FileTrash = .current) -> Bool {
         guard showsTrash else { return false }
         let chosen = urls(for: items)
-        return !chosen.isEmpty && chosen.allSatisfy { location.originalURL(for: $0) != nil }
+        guard !chosen.isEmpty else { return false }
+        let origins = location.originIndex()
+        return chosen.allSatisfy { origins.originalURL(for: $0) != nil }
     }
 
     func putBackItems(_ items: Set<URL>, location: FileTrash = .current) {

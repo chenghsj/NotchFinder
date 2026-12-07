@@ -1,7 +1,7 @@
 import AppKit
 import UniformTypeIdentifiers
 
-struct ClipboardSnapshot {
+struct ClipboardSnapshot: Sendable {
     let contents: ClipboardContents
     let changeCount: Int
     let copiedAt = Date.now

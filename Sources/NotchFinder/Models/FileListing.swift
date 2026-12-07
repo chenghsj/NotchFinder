@@ -11,6 +11,7 @@ struct FileListing {
 
         @MainActor
         init?(folder: URL?, browser: FileBrowser, order: ([FileEntry]) -> [FileEntry] = { $0 }) {
+            guard !browser.isFiltering else { return nil }
             if let folder {
                 guard let folderIndex = browser.columnPath.firstIndex(of: folder) else { return nil }
                 index = folderIndex + 1
@@ -83,6 +84,12 @@ struct FileListing {
     @MainActor
     init(browser: FileBrowser, settings: NotchSettings, inDisplayOrder: Bool = true) {
         displayMode = browser.displayMode
+        if browser.isFiltering {
+            entries = []
+            groups = nil
+            columns = []
+            return
+        }
         let sortOrder = browser.tableSortOrder
         let preferred = settings.fileSort
         let foldersFirst = settings.foldersFirst
@@ -188,6 +195,13 @@ struct FileListing {
             if result.count == ids.count { break }
         }
         return result
+    }
+
+    var selectableIDs: Set<URL> {
+        if displayMode == .columns {
+            return Set(columns.first(where: \.isActive)?.entries.map(\.id) ?? [])
+        }
+        return visibleIDs
     }
 
     var visibleIDs: Set<URL> { Set(entries.map(\.url)) }

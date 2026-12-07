@@ -29,8 +29,8 @@ struct FinderFeaturesTests {
         #expect(await history.replay(.redo) == nil)
         #expect(FileManager.default.fileExists(atPath: duplicateURL.path))
 
-        // 2. Finder Tags toggle + clear + Undo/Redo
-        #expect(await history.perform { try LocalFileOperations.toggleTag("Work", on: [original, duplicateURL]) } == nil)
+        // 2. Finder Tags add + clear + Undo/Redo
+        #expect(await history.perform { try LocalFileOperations.addTag(FileTag(name: "Work", color: .none), to: [original, duplicateURL]) } == nil)
         #expect(try await FileBrowser.TagSelection.read(for: [original, duplicateURL]).common == ["Work"])
         #expect(await history.perform { try LocalFileOperations.clearTags(on: [original]) } == nil)
         #expect(try await FileBrowser.TagSelection.read(for: [original]).any.isEmpty)
@@ -391,7 +391,7 @@ struct FinderFeaturesTests {
         next.showInfo()
         let directory = try #require(next.inspectedItems?.urls)
         #expect(directory == [next.directory])
-        next.toggleTag(FileTag(name: "Folder", color: .blue), on: directory)
+        next.setTag(FileTag(name: "Folder", color: .blue), applied: true, on: directory)
         try await waitUntil { !next.isUpdatingFiles }
         #expect(try await FileBrowser.TagSelection.read(for: directory, catalog: next.sidebar.allTags).common == ["Folder"])
         next.clearTags(on: directory)
@@ -549,6 +549,72 @@ struct FinderFeaturesTests {
         #expect(try manager.contentsOfDirectory(atPath: trash.path) == ["Later.txt"])
     }
 
+    @Test func trashRetainsLiveOriginsBeyondFiveHundredAndChecksCurrentFileIdentity() async throws {
+        let fixture = try FeatureTestWorkspace()
+        defer { fixture.cleanUp() }
+        let parent = try fixture.createFolder("Trash")
+        let location = FileTrash.isolated(parent)
+        var moved: [URL] = []
+        for i in 0..<501 {
+            let url = fixture.directory.appending(path: "File-\(i)")
+            try Data().write(to: url)
+            moved.append(try location.move(url))
+        }
+        let sidebar = SidebarLocations(defaults: fixture.defaults, trashDirectory: parent)
+        let browser = FileBrowser(initialDirectory: parent, sidebar: sidebar, settings: NotchSettings(defaults: fixture.defaults))
+        browser.reload()
+        try await waitUntil { browser.entries.count == 501 }
+        #expect(browser.canPutBack(Set(browser.entries.map(\.id)), location: location))
+        let index = location.originIndex()
+        #expect(moved.allSatisfy { index.originalURL(for: $0)?.lastPathComponent == $0.lastPathComponent })
+        let first = moved[0]
+        try FileManager.default.moveItem(at: first, to: fixture.directory.appending(path: "elsewhere"))
+        try Data().write(to: first)
+        #expect(index.originalURL(for: first) == nil)
+        #expect(!browser.canPutBack(Set(browser.entries.map(\.id)), location: location))
+        try Data([7]).write(to: fixture.directory.appending(path: "File-2"))
+        do {
+            _ = try LocalFileOperations.putBack([moved[1], moved[2], moved[500]], from: parent, location: location)
+            Issue.record("Put Back should report the occupied destination")
+        } catch let error as LocalFileOperations.Failure {
+            #expect(error.reversals.count == 2)
+        }
+        #expect(location.originalURL(for: moved[2])?.lastPathComponent == "File-2")
+        #expect(try Data(contentsOf: fixture.directory.appending(path: "File-2")) == Data([7]))
+        for name in ["File-1", "File-500"] {
+            #expect(FileManager.default.fileExists(atPath: fixture.directory.appending(path: name).path))
+        }
+    }
+
+    @Test func originCleanupChecksIdentityAndLeavesOtherTrashDirectoriesAlone() throws {
+        let fixture = try FeatureTestWorkspace()
+        defer { fixture.cleanUp() }
+        let trash = FileTrash.isolated(try fixture.createFolder("Trash"))
+        let other = FileTrash.isolated(try fixture.createFolder("Other Trash"))
+        let sameName = fixture.directory.appending(path: "same-name")
+        let elsewhere = fixture.directory.appending(path: "other-volume-item")
+        for url in [sameName, elsewhere] { try Data().write(to: url) }
+        let stale = try trash.move(sameName)
+        let otherItem = try other.move(elsewhere)
+        let staleKey = try #require(FileTrash.originKeys(for: stale)?.entry)
+        try FileManager.default.moveItem(at: stale, to: fixture.directory.appending(path: "moved-elsewhere"))
+        try Data().write(to: stale)
+
+        let url = fixture.directory.appending(path: ".notchfinder-trash-origins.plist")
+        var paths = try PropertyListDecoder().decode([String: String].self, from: Data(contentsOf: url))
+        // Two current records and 497 legacy records put the next insertion at the cleanup boundary.
+        for i in 0..<497 { paths["legacy-\(i)"] = "/saved/\(i)" }
+        try PropertyListEncoder().encode(paths).write(to: url)
+        let newest = fixture.directory.appending(path: "newest")
+        try Data().write(to: newest)
+        let last = try trash.move(newest)
+        let after = try PropertyListDecoder().decode([String: String].self, from: Data(contentsOf: url))
+        #expect(after[staleKey] == nil)
+        #expect(after["legacy-0"] == "/saved/0")
+        #expect(other.originalURL(for: otherItem)?.lastPathComponent == "other-volume-item")
+        #expect(trash.originalURL(for: last)?.lastPathComponent == "newest")
+    }
+
     @Test func putBackDistinguishesHardLinksAndSupportsLegacyOrigins() throws {
         let fixture = try FeatureTestWorkspace()
         defer { fixture.cleanUp() }
@@ -570,11 +636,19 @@ struct FinderFeaturesTests {
         let legacySource = fixture.directory.appending(path: "legacy.txt")
         try Data().write(to: legacySource)
         let trashed = try trash.move(legacySource)
-        let legacyKey = try #require(trash.originKeys(for: trashed)?.legacy)
+        let legacyKey = try #require(FileTrash.originKeys(for: trashed)?.legacy)
         let legacy = [legacyKey: legacySource.path]
         try PropertyListEncoder().encode(legacy).write(to: fixture.directory.appending(path: ".notchfinder-trash-origins.plist"))
         #expect(trash.originalURL(for: trashed)?.path == legacySource.path)
-        _ = try LocalFileOperations.putBack([trashed], from: parent, location: trash)
+        let current = try trash.move(first)
+        // Older releases decode the whole index as a string dictionary.
+        let oldReader = try PropertyListDecoder().decode([String: String].self, from:
+            Data(contentsOf: fixture.directory.appending(path: ".notchfinder-trash-origins.plist")))
+        #expect(oldReader[legacyKey] == legacySource.path)
+        let currentKey = try #require(FileTrash.originKeys(for: current)?.entry)
+        #expect(oldReader[currentKey] == first.resolvingSymlinksInPath().path)
+        #expect(trash.originalURL(for: trashed)?.path == legacySource.path)
+        _ = try LocalFileOperations.putBack([trashed, current], from: parent, location: trash)
         #expect(manager.fileExists(atPath: legacySource.path))
     }
 

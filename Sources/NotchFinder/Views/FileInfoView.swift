@@ -48,7 +48,7 @@ struct FileInfoView: View {
                             .font(settings.panelFont(size: textSize - 1))
                             .foregroundStyle(.red)
                     }
-                    if let tags {
+                    if !browser.showsTrash {
                         tagsSection(tags)
                     }
                 }
@@ -156,24 +156,24 @@ struct FileInfoView: View {
         .background(.primary.opacity(0.045), in: .rect(cornerRadius: 8))
     }
 
-    private func tagsSection(_ tags: FileBrowser.TagSelection) -> some View {
+    private func tagsSection(_ tags: FileBrowser.TagSelection?) -> some View {
         VStack(alignment: .leading, spacing: 8) {
             HStack {
                 Text(L10n.text("標籤"))
                     .font(settings.panelFont(size: textSize - 1, weight: .semibold))
                     .foregroundStyle(.secondary)
                 Spacer()
-                if !tags.menu.isEmpty {
+                if let tags, !tags.menu.isEmpty {
                     tagActionMenu(tags)
                 }
             }
 
-            if tags.applied.isEmpty {
-                Text(L10n.text("沒有標籤"))
+            if let tags, !tags.applied.isEmpty {
+                appliedTagChips(tags.applied)
+            } else {
+                Text(tags == nil ? L10n.text("載入中…") : L10n.text("沒有標籤"))
                     .font(settings.panelFont(size: textSize - 1))
                     .foregroundStyle(.secondary)
-            } else {
-                appliedTagChips(tags.applied)
             }
 
             newTagInputRow
@@ -182,7 +182,7 @@ struct FileInfoView: View {
 
     private func tagActionMenu(_ tags: FileBrowser.TagSelection) -> some View {
         Menu(L10n.text("設定標籤")) {
-            FileTagToggleButtons(selection: tags) { browser.toggleTag($0, on: urls) }
+            FileTagToggleButtons(selection: tags) { browser.setTag($0, applied: $1, on: urls) }
             if !tags.applied.isEmpty {
                 Divider()
                 Button(L10n.text("清除標籤"), role: .destructive) { browser.clearTags(on: urls) }

@@ -31,15 +31,17 @@ struct ClipboardContentsView: View {
     @State private var selectedID: ClipboardHistory.Row.ID?
     @State private var query = ""
     @State private var filter: Filter = .all
+    @State private var matches: ClipboardSearch.Matches?
     @State private var showsSearch = true
     @FocusState private var searchFocused: Bool
 
     private var thumbnailSide: CGFloat { interfaceSize.row.icon + 4 }
 
     var body: some View {
-        let search = query.trimmingCharacters(in: .whitespacesAndNewlines)
-        let visibleRows = rows.filter { filter.includes($0.contents) && (search.isEmpty || $0.contents.matches(search)) }
-        let selected = visibleRows.first { $0.id == selectedID } ?? visibleRows.first
+        let candidates = rows.filter { filter.includes($0.contents) }
+        let search = ClipboardSearch(query: query, rows: candidates)
+        let visibleRows = search.visibleRows(in: candidates, using: matches)
+        let selected = visibleRows?.first { $0.id == selectedID } ?? visibleRows?.first
 
         VStack(spacing: 0) {
             searchBar
@@ -59,7 +61,7 @@ struct ClipboardContentsView: View {
                 .padding(.horizontal, 12)
                 .padding(.vertical, 5)
             }
-            if let selected {
+            if let visibleRows, let selected {
                 ClipboardSplitView(listWidth: $listWidth, textSize: interfaceSize.panelText) {
                     historyList(visibleRows, selected: selected)
                 } preview: { paneWidth in
@@ -71,12 +73,15 @@ struct ClipboardContentsView: View {
                             .frame(maxWidth: .infinity, maxHeight: .infinity)
                     }
                 }
+            } else if visibleRows == nil {
+                ProgressView(L10n.text("載入中…"))
+                    .frame(maxWidth: .infinity, maxHeight: .infinity)
             } else {
                 ContentUnavailableView(rows.isEmpty ? L10n.text("剪貼簿沒有內容") : L10n.text("找不到符合的項目"),
                                        systemImage: rows.isEmpty ? "clipboard" : "magnifyingglass")
                     .frame(maxWidth: .infinity, maxHeight: .infinity)
             }
-            footer(count: visibleRows.count)
+            footer(count: visibleRows?.count)
         }
         .frame(maxWidth: .infinity, maxHeight: .infinity)
         .font(.system(size: interfaceSize.panelText))
@@ -89,6 +94,11 @@ struct ClipboardContentsView: View {
             } else {
                 focusSearch()
             }
+        }
+        .task(id: search) {
+            guard visibleRows == nil,
+                  let result = try? await search.run(in: candidates), !Task.isCancelled else { return }
+            matches = result
         }
         .onChange(of: selected?.id) { _, id in clipboardPaste.clearFeedback(except: id) }
     }
@@ -232,16 +242,18 @@ struct ClipboardContentsView: View {
 
     @ViewBuilder
     private func thumbnail(_ row: ClipboardHistory.Row) -> some View {
-        if case .image(_, let data) = row.contents,
-           let image = ClipboardImage.thumbnail(data, id: row.id, maxPixels: Int(thumbnailSide * 2)) {
-            Image(decorative: image, scale: 2)
-                .resizable()
-                .scaledToFit()
-                .clipShape(.rect(cornerRadius: 4))
+        let icon = Image(systemName: row.contents.symbol)
+            .font(.system(size: interfaceSize.row.icon))
+            .foregroundStyle(.secondary)
+        if case .image(_, let data) = row.contents {
+            ClipboardThumbnail(data: data, id: row.id, maxPixels: Int(thumbnailSide * 2)) { image in
+                Image(decorative: image, scale: 2)
+                    .resizable()
+                    .scaledToFit()
+                    .clipShape(.rect(cornerRadius: 4))
+            } placeholder: { _ in icon }
         } else {
-            Image(systemName: row.contents.symbol)
-                .font(.system(size: interfaceSize.row.icon))
-                .foregroundStyle(.secondary)
+            icon
         }
     }
 
@@ -310,10 +322,12 @@ struct ClipboardContentsView: View {
         .padding(.vertical, 7)
     }
 
-    private func footer(count: Int) -> some View {
+    private func footer(count: Int?) -> some View {
         HStack(spacing: 9) {
-            Text(L10n.text("%@ 個項目", count.formatted(.number.locale(L10n.locale))))
-                .foregroundStyle(.secondary)
+            if let count {
+                Text(L10n.text("%@ 個項目", count.formatted(.number.locale(L10n.locale))))
+                    .foregroundStyle(.secondary)
+            }
             Spacer(minLength: 0)
         }
         .modifier(PanelFooterStyle(textSize: interfaceSize.panelText - 1))
@@ -385,6 +399,7 @@ private struct ClipboardItemPreview: View {
     let row: ClipboardHistory.Row
     let textSize: CGFloat
     let paneWidth: CGFloat
+    @State private var dimensions: String?
     private let contentPadding: CGFloat = 12
 
     var body: some View {
@@ -401,9 +416,9 @@ private struct ClipboardItemPreview: View {
                         case .text:
                             info(L10n.text("種類"), L10n.text("文字"))
                             info(L10n.text("大小"), size)
-                        case .image(_, let data):
+                        case .image:
                             info(L10n.text("種類"), L10n.text("圖片"))
-                            if let dimensions = ClipboardImage.dimensions(data, id: row.id) { info(L10n.text("尺寸"), dimensions) }
+                            if let dimensions { info(L10n.text("尺寸"), dimensions) }
                             info(L10n.text("大小"), size)
                         case .files(let urls):
                             info(L10n.text("種類"), L10n.text("檔案"))
@@ -419,6 +434,11 @@ private struct ClipboardItemPreview: View {
                 }
             }
             .padding(contentPadding)
+        }
+        .task(id: row.id) {
+            guard case .image(_, let data) = row.contents else { return }
+            let size = await ClipboardImage.shared.dimensions(data, id: row.id)
+            if !Task.isCancelled { dimensions = size }
         }
     }
 
@@ -440,7 +460,7 @@ private struct ClipboardItemPreview: View {
                 }
             }
         case .image(_, let data):
-            if let image = ClipboardImage.thumbnail(data, id: row.id, maxPixels: 1000) {
+            ClipboardThumbnail(data: data, id: row.id, maxPixels: 1000) { image in
                 // A legacy scrollbar narrows the image. Reserve its height using the full pane
                 // so showing the scrollbar cannot shrink the document enough to hide it again.
                 let width = max(0, paneWidth - 2 * contentPadding)
@@ -451,9 +471,13 @@ private struct ClipboardItemPreview: View {
                     .frame(maxWidth: .infinity, minHeight: height, maxHeight: height)
                     .clipShape(.rect(cornerRadius: 8))
                     .accessibilityLabel(L10n.text("剪貼簿圖片"))
-            } else {
-                Label(L10n.text("無法預覽此圖片"), systemImage: "photo")
-                    .foregroundStyle(.secondary)
+            } placeholder: { failed in
+                if failed {
+                    Label(L10n.text("無法預覽此圖片"), systemImage: "photo")
+                        .foregroundStyle(.secondary)
+                } else {
+                    ProgressView().accessibilityLabel(L10n.text("載入中…"))
+                }
             }
         case .empty:
             EmptyView()
@@ -473,7 +497,33 @@ private struct ClipboardItemPreview: View {
     }
 }
 
-enum ClipboardImage {
+private struct ClipboardThumbnail<Content: View, Placeholder: View>: View {
+    let data: Data
+    let id: ClipboardHistory.Row.ID
+    let maxPixels: Int
+    @ViewBuilder let content: (CGImage) -> Content
+    @ViewBuilder let placeholder: (Bool) -> Placeholder
+    @State private var resolved: (key: String, image: CGImage?)?
+
+    var body: some View {
+        let key = ClipboardImage.cacheKey(id, maxPixels)
+        let current = resolved?.key == key ? resolved : nil
+        let image = current?.image ?? ClipboardImage.cachedThumbnail(for: key)
+        Group {
+            if let image { content(image) } else { placeholder(current != nil) }
+        }
+        .task(id: key) {
+            guard current == nil else { return }
+            let loaded: CGImage?
+            if let image { loaded = image }
+            else { loaded = await ClipboardImage.shared.thumbnail(data, id: id, maxPixels: maxPixels) }
+            if !Task.isCancelled { resolved = (key, loaded) }
+        }
+    }
+}
+
+actor ClipboardImage {
+    static let shared = ClipboardImage()
     private final class CachedImage {
         let image: CGImage
         init(_ image: CGImage) { self.image = image }
@@ -486,27 +536,37 @@ enum ClipboardImage {
         return cache
     }()
 
-    nonisolated(unsafe) private static let dimensionsCache: NSCache<NSString, NSString> = {
+    private let dimensionsCache: NSCache<NSString, NSString> = {
         let cache = NSCache<NSString, NSString>()
         cache.countLimit = 128
         return cache
     }()
 
-    static func thumbnail(_ data: Data, id: ClipboardHistory.Row.ID, maxPixels: Int) -> CGImage? {
-        let key = "\(id.cacheKey):\(maxPixels)" as NSString
-        if let cached = thumbnails.object(forKey: key) { return cached.image }
+    static func cacheKey(_ id: ClipboardHistory.Row.ID, _ maxPixels: Int) -> String {
+        "\(id.cacheKey):\(maxPixels)"
+    }
+
+    static func cachedThumbnail(for key: String) -> CGImage? {
+        thumbnails.object(forKey: key as NSString)?.image
+    }
+
+    func thumbnail(_ data: Data, id: ClipboardHistory.Row.ID, maxPixels: Int) -> CGImage? {
+        guard !Task.isCancelled else { return nil }
+        let key = Self.cacheKey(id, maxPixels)
+        if let cached = Self.cachedThumbnail(for: key) { return cached }
         guard let source = source(data),
               let image = CGImageSourceCreateThumbnailAtIndex(source, 0, [
                   kCGImageSourceCreateThumbnailFromImageAlways: true,
                   kCGImageSourceCreateThumbnailWithTransform: true,
+                  kCGImageSourceShouldCacheImmediately: true,
                   kCGImageSourceThumbnailMaxPixelSize: maxPixels
               ] as CFDictionary) else { return nil }
         let cost = max(1, image.bytesPerRow * image.height)
-        thumbnails.setObject(CachedImage(image), forKey: key, cost: cost)
+        Self.thumbnails.setObject(CachedImage(image), forKey: key as NSString, cost: cost)
         return image
     }
 
-    static func dimensions(_ data: Data, id: ClipboardHistory.Row.ID) -> String? {
+    func dimensions(_ data: Data, id: ClipboardHistory.Row.ID) -> String? {
         let key = id.cacheKey as NSString
         if let cached = dimensionsCache.object(forKey: key) { return cached as String }
         guard let source = source(data),
@@ -518,7 +578,7 @@ enum ClipboardImage {
         return text
     }
 
-    private static func source(_ data: Data) -> CGImageSource? {
+    private func source(_ data: Data) -> CGImageSource? {
         CGImageSourceCreateWithData(data as CFData, [kCGImageSourceShouldCache: false] as CFDictionary)
     }
 }

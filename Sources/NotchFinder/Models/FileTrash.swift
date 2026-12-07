@@ -6,7 +6,9 @@ enum FileTrash: Sendable {
     case isolated(URL)
 
     private static let originsLock = NSLock()
-    private static let maxRecordedOrigins = 500
+    private static let originCleanupInterval = 500
+    // File identity keys begin with a device number. Keep paths readable by older releases.
+    private static let trashDirectoriesKey = "NotchFinder.trashDirectories"
 
     static let current: Self = {
         let environment = ProcessInfo.processInfo.environment
@@ -46,7 +48,7 @@ enum FileTrash: Sendable {
         let legacy: String?
     }
 
-    func originKeys(for item: URL) -> OriginKeys? {
+    static func originKeys(for item: URL) -> OriginKeys? {
         var info = stat()
         let ok = item.withUnsafeFileSystemRepresentation { path in
             guard let path else { return false }
@@ -59,66 +61,101 @@ enum FileTrash: Sendable {
                           legacy: legacyIsUnambiguous ? identity : nil)
     }
 
-    func originalURL(for trashedItem: URL) -> URL? {
-        guard let keys = originKeys(for: trashedItem) else { return nil }
-        let path = Self.originsLock.withLock {
-            let origins = loadOrigins()
-            return origins[keys.entry] ?? keys.legacy.flatMap { origins[$0] }
-        }
-        guard let path, path.hasPrefix("/") else { return nil }
-        return URL(fileURLWithPath: path, isDirectory: trashedItem.hasDirectoryPath)
+    fileprivate struct Origin: Equatable, Sendable {
+        let path: String
+        let trashDirectory: String?
     }
 
-    func forgetOrigin(for keys: OriginKeys) {
-        Self.originsLock.withLock {
-            var origins = loadOrigins()
-            origins.removeValue(forKey: keys.entry)
-            if let legacy = keys.legacy { origins.removeValue(forKey: legacy) }
-            saveOrigins(origins)
+    struct OriginIndex {
+        fileprivate let records: [String: Origin]
+
+        func originalURL(for item: URL) -> URL? {
+            guard let keys = FileTrash.originKeys(for: item) else { return nil }
+            return originalURL(for: item, keys: keys)
+        }
+
+        func originalURL(for item: URL, keys: OriginKeys) -> URL? {
+            guard let origin = records[keys.entry] ?? keys.legacy.flatMap({ records[$0] }),
+                  origin.path.hasPrefix("/") else { return nil }
+            return URL(fileURLWithPath: origin.path, isDirectory: item.hasDirectoryPath)
         }
     }
 
-    private func recordOrigin(_ originalPath: String, for trashedItem: URL) {
-        guard let keys = originKeys(for: trashedItem) else { return }
-        let key = keys.entry
+    func originIndex() -> OriginIndex {
+        Self.originsLock.withLock { OriginIndex(records: loadOrigins()) }
+    }
+
+    func originalURL(for item: URL) -> URL? { originIndex().originalURL(for: item) }
+
+    func forgetOrigins(_ removed: [OriginKeys], matching snapshot: OriginIndex? = nil) {
+        guard !removed.isEmpty else { return }
         Self.originsLock.withLock {
             var origins = loadOrigins()
-            if let legacy = keys.legacy { origins.removeValue(forKey: legacy) }
-            origins[key] = originalPath
-            if origins.count > Self.maxRecordedOrigins, let trashDirectory = directory {
-                let existingKeys = Set(
-                    ((try? FileManager.default.contentsOfDirectory(at: trashDirectory, includingPropertiesForKeys: nil)) ?? [])
-                        .compactMap(originKeys(for:))
-                        .flatMap { [$0.entry, $0.legacy].compactMap { $0 } }
-                )
-                origins = origins.filter { existingKeys.contains($0.key) || $0.key == key }
-                while origins.count > Self.maxRecordedOrigins, let victim = origins.keys.first(where: { $0 != key }) {
-                    origins.removeValue(forKey: victim)
+            for keys in removed {
+                for key in [keys.entry, keys.legacy].compactMap({ $0 }) {
+                    if snapshot == nil || origins[key] == snapshot?.records[key] {
+                        origins.removeValue(forKey: key)
+                    }
                 }
             }
             saveOrigins(origins)
         }
     }
 
-    private func loadOrigins() -> [String: String] {
-        guard let data = try? Data(contentsOf: originsURL),
-              let dictionary = try? PropertyListDecoder().decode([String: String].self, from: data) else {
-            return [:]
+    private func recordOrigin(_ originalPath: String, for trashedItem: URL) {
+        guard let keys = Self.originKeys(for: trashedItem) else { return }
+        let key = keys.entry
+        Self.originsLock.withLock {
+            var origins = loadOrigins()
+            if let legacy = keys.legacy { origins.removeValue(forKey: legacy) }
+            let parent = trashedItem.deletingLastPathComponent().standardizedFileURL
+            origins[key] = Origin(path: originalPath, trashDirectory: parent.path)
+            // Prune only records from this accessible trash directory and device.
+            // Other volumes may be offline, and legacy records have no directory provenance.
+            if origins.count.isMultiple(of: Self.originCleanupInterval),
+               let items = try? FileManager.default.contentsOfDirectory(at: parent, includingPropertiesForKeys: nil),
+               let device = key.split(separator: ":", maxSplits: 1).first {
+                let keys = items.compactMap { Self.originKeys(for: $0)?.entry }
+                let prefix = String(device) + ":"
+                if keys.count == items.count {
+                    let existing = Set(keys)
+                    origins = origins.filter { id, origin in
+                        id == key || origin.trashDirectory != parent.path || !id.hasPrefix(prefix) || existing.contains(id)
+                    }
+                }
+            }
+            saveOrigins(origins)
         }
-        return dictionary
     }
 
-    private func saveOrigins(_ origins: [String: String]) {
+    private func loadOrigins() -> [String: Origin] {
+        guard let data = try? Data(contentsOf: originsURL),
+              var paths = try? PropertyListDecoder().decode([String: String].self, from: data) else { return [:] }
+        // Directory provenance is optional. Losing it only postpones stale-record cleanup.
+        let directories = paths.removeValue(forKey: Self.trashDirectoriesKey).flatMap {
+            try? JSONDecoder().decode([String: String].self, from: Data($0.utf8))
+        } ?? [:]
+        return paths.reduce(into: [:]) { records, pair in
+            records[pair.key] = Origin(path: pair.value, trashDirectory: directories[pair.key])
+        }
+    }
+
+    private func saveOrigins(_ origins: [String: Origin]) {
         let url = originsURL
         if origins.isEmpty {
             try? FileManager.default.removeItem(at: url)
             return
         }
+        var paths = origins.mapValues(\.path)
+        let directories = origins.compactMapValues(\.trashDirectory)
+        if !directories.isEmpty, let metadata = try? JSONEncoder().encode(directories) {
+            paths[Self.trashDirectoriesKey] = String(decoding: metadata, as: UTF8.self)
+        }
         let parent = url.deletingLastPathComponent()
         try? FileManager.default.createDirectory(at: parent, withIntermediateDirectories: true)
         let encoder = PropertyListEncoder()
         encoder.outputFormat = .binary
-        if let data = try? encoder.encode(origins) {
+        if let data = try? encoder.encode(paths) {
             try? data.write(to: url, options: .atomic)
         }
     }

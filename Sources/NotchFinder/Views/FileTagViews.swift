@@ -108,7 +108,7 @@ struct FileTagSelectionReader<Content: View>: View {
     let browser: FileBrowser
     let targets: [URL]
     let listed: [FileEntry]
-    @ViewBuilder let content: (FileBrowser.TagSelection) -> Content
+    @ViewBuilder let content: (FileBrowser.TagSelection?) -> Content
 
     private struct Request: Equatable {
         let targets: [URL]
@@ -121,14 +121,13 @@ struct FileTagSelectionReader<Content: View>: View {
     var body: some View {
         let catalog = browser.sidebar.allTags
         let request = Request(targets: targets, catalog: catalog, contentsReadGeneration: browser.contentsReadGeneration)
-        let selection: FileBrowser.TagSelection
+        let selection: FileBrowser.TagSelection?
         if let verified, verified.request == request {
             selection = verified.selection
+        } else if listed.count == targets.count {
+            selection = FileBrowser.TagSelection(tagsByItem: listed.map(\.tags), catalog: catalog)
         } else {
-            var groups = listed.map(\.tags)
-            // A target without a row (such as the inspected folder itself) has no known common tags yet.
-            if listed.count < targets.count { groups.append([]) }
-            selection = FileBrowser.TagSelection(tagsByItem: groups, catalog: catalog)
+            selection = nil
         }
         return content(selection)
             .task(id: request) {
@@ -141,18 +140,18 @@ struct FileTagSelectionReader<Content: View>: View {
 
 struct FileTagToggleButtons: View {
     let selection: FileBrowser.TagSelection
-    let toggle: (FileTag) -> Void
+    let setApplied: (FileTag, Bool) -> Void
 
     var body: some View {
         ForEach(selection.menu) { tag in
-            Button { toggle(tag) } label: {
-                let mark: TagSelectionMark = if selection.common.contains(tag.name) {
-                    .selected
-                } else if selection.any.contains(tag.name) {
-                    .partial
-                } else {
-                    .none
-                }
+            let mark: TagSelectionMark = if selection.common.contains(tag.name) {
+                .selected
+            } else if selection.any.contains(tag.name) {
+                .partial
+            } else {
+                .none
+            }
+            Button { setApplied(tag, mark != .selected) } label: {
                 TagMenuLabel(name: tag.name, color: tag.color, mark: mark)
             }
         }

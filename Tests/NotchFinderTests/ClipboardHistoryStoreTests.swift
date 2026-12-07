@@ -4,6 +4,35 @@ import Testing
 
 @MainActor
 struct ClipboardHistoryStoreTests {
+    @Test func clipboardSearchPublishesOnlyMatchesForTheCurrentQueryAndRows() async throws {
+        let text = ClipboardHistory.Row.recorded(.init(copiedAt: .now, contents: .text("Café near home")))
+        let file = ClipboardHistory.Row.current(.init(contents: .files([URL(filePath: "/tmp/CAFE.pdf")]), changeCount: 1))
+        let rows = [text, file]
+        let first = ClipboardSearch(query: "  cafe\n", rows: rows)
+        let second = ClipboardSearch(query: ".pdf", rows: rows)
+        let secondMatches = try await second.run(in: rows)
+        let late = try await first.run(in: rows)
+        #expect(first.visibleRows(in: rows, using: late)?.map(\.id) == rows.map(\.id))
+        #expect(second.visibleRows(in: rows, using: late) == nil)
+        #expect(second.visibleRows(in: rows, using: secondMatches)?.map(\.id) == [file.id])
+
+        let filtered = [text]
+        let filesExcluded = ClipboardSearch(query: ".pdf", rows: filtered)
+        #expect(filesExcluded.visibleRows(in: filtered, using: secondMatches) == nil)
+        let empty = try await filesExcluded.run(in: filtered)
+        #expect(filesExcluded.visibleRows(in: filtered, using: empty)?.isEmpty == true)
+        let cleared = ClipboardSearch(query: " ", rows: rows)
+        #expect(cleared.visibleRows(in: rows, using: late)?.map(\.id) == rows.map(\.id))
+
+        let updated = [text, ClipboardHistory.Row.current(.init(contents: .text("updated"), changeCount: 2))]
+        #expect(ClipboardSearch(query: ".pdf", rows: updated).visibleRows(in: updated, using: secondMatches) == nil)
+        let cancelled = Task {
+            withUnsafeCurrentTask { $0?.cancel() }
+            return try await first.run(in: rows)
+        }
+        await #expect(throws: CancellationError.self) { try await cancelled.value }
+    }
+
     @Test func oldHistoryMigratesAndDuplicateCopiesReusePayloadFiles() throws {
         let fixture = try Fixture()
         defer { fixture.cleanUp() }

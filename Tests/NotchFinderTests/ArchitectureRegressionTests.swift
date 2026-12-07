@@ -1455,6 +1455,98 @@ struct ArchitectureRegressionTests {
         #expect(searchStreams.last?.0 == .tag("Project"))
     }
 
+    @Test func folderEventsRefreshOnlyAffectedExpansionsAndFullRescansRefreshAll() async throws {
+        let fixture = try TestWorkspace()
+        defer { fixture.cleanUp() }
+        let root = fixture.directory
+        let folders = try (1...10).map { try fixture.createFolder("Child-\($0)") }
+        let nested = folders[0].appending(path: "Nested", directoryHint: .isDirectory)
+        try FileManager.default.createDirectory(at: nested, withIntermediateDirectories: false)
+        let all = folders + [nested, root]
+        var reads: [URL: Int] = [:]
+        let refresh = BrowserContentRefresh(
+            destination: .folder(root), includeHidden: false,
+            source: .init(read: { destination, _ in
+                if case .folder(let url) = destination { reads[url, default: 0] += 1 }
+                return []
+            }, searchUpdates: SpotlightFileSearch.updates(in:includeHidden:)),
+            fileOperationInProgress: { false }, deliver: { _ in }
+        )
+        refresh.setActive(true, includeHidden: false, revalidation: .immediately)
+        defer { refresh.setActive(false, includeHidden: false, revalidation: .immediately) }
+        try await waitUntil { reads == [root: 1] }
+        for child in folders + [nested] { refresh.expand(child) }
+        let fullRead = Dictionary(uniqueKeysWithValues: all.map { ($0, 1) })
+        try await waitUntil { reads == fullRead }
+
+        // IgnoreSelf is enabled on the real FSEvents stream, so create the root file from another process.
+        reads = [:]
+        let touch = Process()
+        touch.executableURL = URL(filePath: "/usr/bin/touch")
+        touch.arguments = [root.appending(path: "New.txt").path]
+        try touch.run()
+        touch.waitUntilExit()
+        try #require(touch.terminationStatus == 0)
+        try await waitUntil { reads[root] != nil }
+        #expect(reads == [root: 1])
+
+        // A coalesced root and child change must deliver both without reloading siblings.
+        reads = [:]
+        let rootFile = root.appending(path: "Another.txt").resolvingSymlinksInPath().path
+        let nestedFile = nested.appending(path: "Note.txt").resolvingSymlinksInPath().path
+        refresh.receiveFolderChanges([rootFile, nestedFile], rescan: false)
+        try await waitUntil { reads[nested] != nil }
+        #expect(reads == [root: 1, nested: 1])
+
+        reads = [:]
+        refresh.receiveFolderChanges([folders[0].resolvingSymlinksInPath().path], rescan: false)
+        try await waitUntil { reads[nested] != nil }
+        #expect(reads == [root: 1, folders[0]: 1, nested: 1])
+
+        reads = [:]
+        refresh.receiveFolderChanges([], rescan: true)
+        try await waitUntil { reads == fullRead }
+        reads = [:]
+        refresh.reload()
+        try await waitUntil { reads == fullRead }
+    }
+
+    @Test func spotlightSnapshotsLeaveWatchedChildrenAloneAndExplicitReloadCatchesUp() async throws {
+        let fixture = try TestWorkspace()
+        defer { fixture.cleanUp() }
+        let folder = try fixture.createFolder("Watched")
+        var feed: AsyncThrowingStream<[FileEntry], Error>.Continuation?
+        var subscriptions = 0
+        var snapshots = 0
+        var reads = 0
+        let refresh = BrowserContentRefresh(destination: .tag("Project"), includeHidden: false,
+            source: .init(read: { _, _ in reads += 1; return [] }, searchUpdates: { _, _ in
+                let (stream, continuation) = AsyncThrowingStream<[FileEntry], Error>.makeStream()
+                feed = continuation
+                subscriptions += 1
+                return stream
+            }), fileOperationInProgress: { false }, deliver: { if case .root = $0 { snapshots += 1 } })
+        refresh.setActive(true, includeHidden: false, revalidation: .immediately)
+        defer {
+            refresh.setActive(false, includeHidden: false, revalidation: .immediately)
+            feed?.finish()
+        }
+        try await waitUntil { subscriptions == 1 }
+        feed?.yield([])
+        try await waitUntil { snapshots == 1 }
+        refresh.expand(folder)
+        try await waitUntil { reads == 1 && refresh.loadingFolders.isEmpty }
+        feed?.yield([])
+        try await waitUntil { snapshots == 2 && refresh.loadingFolders.isEmpty }
+        #expect(reads == 1)
+        try touchExternally("new.txt", in: folder)
+        try await waitUntil { reads == 2 }
+        refresh.reload()
+        try await waitUntil { subscriptions == 2 }
+        feed?.yield([])
+        try await waitUntil { snapshots == 3 && reads == 3 }
+    }
+
     @Test func expandedTagFolderTracksUntaggedFilesWithoutASpotlightUpdate() async throws {
         let fixture = try TestWorkspace()
         defer { fixture.cleanUp() }
@@ -1631,6 +1723,70 @@ struct ArchitectureRegressionTests {
         }
     }
 
+    @Test @available(macOS 14.4, *)
+    func inspectingCurrentFolderWaitsForItsTagsWhenThereIsNoListingRow() async throws {
+        let fixture = try TestWorkspace()
+        defer { fixture.cleanUp() }
+        let tag = FileTag(name: "Tagged folder", color: .red)
+        try FinderTags.writeFileTags([tag], to: fixture.directory)
+        let browser = FileBrowser(initialDirectory: fixture.directory, settings: NotchSettings(defaults: fixture.defaults))
+        browser.showInfo()
+        let targets = try #require(browser.inspectedItems?.urls)
+        let menu = NSHostingMenu(rootView: FileTagSelectionReader(browser: browser, targets: targets,
+                                                                  listed: browser.entries(matching: Set(targets))) { tags in
+            if let tags {
+                FileTagToggleButtons(selection: tags) { browser.setTag($0, applied: $1, on: targets) }
+            } else {
+                Text(L10n.text("載入中…"))
+            }
+        })
+        #expect(menu.item(withTitle: L10n.text("載入中…")) != nil)
+        try await waitUntil { menu.item(withTitle: "✓ Tagged folder") != nil }
+    }
+
+    @Test @available(macOS 14.4, *)
+    func fileTagMenuActionHonorsTheDisplayedMarkAfterExternalEdits() async throws {
+        let fixture = try TestWorkspace()
+        defer { fixture.cleanUp() }
+        let files = ["One.txt", "Two.txt"].map { fixture.directory.appending(path: $0) }
+        let shared = FileTag(name: "Shared", color: .red)
+        let other = FileTag(name: "Other", color: .blue)
+        for url in files {
+            try Data().write(to: url)
+            try FinderTags.writeFileTags([shared], to: url)
+        }
+        let browser = FileBrowser(initialDirectory: fixture.directory, settings: NotchSettings(defaults: fixture.defaults))
+        browser.reload()
+        try await waitUntil { browser.entries.count == 2 }
+        try FinderTags.writeFileTags([other], to: files[0])
+        let selected = Set(browser.entries.map(\.id))
+        let menu = NSHostingMenu(rootView: FileCommands(browser: browser, items: selected, cleanupInstaller: false))
+        let tags = try #require(menu.item(withTitle: L10n.text("標籤"))?.submenu)
+        let index = tags.indexOfItem(withTitle: "✓ Shared")
+        try #require(index >= 0)
+        let item = tags.items[index]
+        let action = try #require(item.action)
+        try #require(NSApplication.shared.sendAction(action, to: item.target, from: item))
+        try await waitUntil { FinderTags.readFileTags(at: files[1]).isEmpty }
+        #expect(FinderTags.readFileTags(at: files[0]) == [other])
+
+        // The displayed partial mark means add, even if every target now already has the tag.
+        try FinderTags.writeFileTags([other, shared], to: files[0])
+        browser.reload()
+        try await waitUntil { !browser.isLoading }
+        try FinderTags.writeFileTags([shared], to: files[1])
+        let nextMenu = NSHostingMenu(rootView: FileCommands(browser: browser, items: selected, cleanupInstaller: false))
+        let nextTags = try #require(nextMenu.item(withTitle: L10n.text("標籤"))?.submenu)
+        let partial = nextTags.indexOfItem(withTitle: "– Shared")
+        try #require(partial >= 0)
+        let nextItem = nextTags.items[partial]
+        let nextAction = try #require(nextItem.action)
+        try #require(NSApplication.shared.sendAction(nextAction, to: nextItem.target, from: nextItem))
+        try await waitUntil { !browser.isUpdatingFiles }
+        #expect(try await FileBrowser.TagSelection.read(for: files).common == ["Shared"])
+        #expect(FinderTags.readFileTags(at: files[0]).contains(other))
+    }
+
     @Test func listingSelectionUsesVisibleSortedRows() async throws {
         let fixture = try TestWorkspace()
         defer { fixture.cleanUp() }
@@ -1718,8 +1874,44 @@ struct ArchitectureRegressionTests {
         #expect(sortKeyReads.withLock { $0 } == readsAfterFirstListing)
 
         browser.filter = "Item-99"
+        try await waitUntil { !browser.isFiltering }
+        #expect(!browser.listing.entries.isEmpty)
         #expect(browser.listing.entries.allSatisfy { $0.name.contains("Item-99") })
         #expect(sortKeyReads.withLock { $0 } > readsAfterFirstListing)
+    }
+
+    @Test func largeFolderFilterDiscardsSupersededResultsAndReconcilesSelection() async throws {
+        let fixture = try TestWorkspace()
+        defer { fixture.cleanUp() }
+        var files = (0..<2000).map { i in
+            let name = "Item-\(i)"
+            return FileEntry(url: fixture.directory.appending(path: name), name: name, isFolder: false,
+                             isSymbolicLink: false, fileKind: .file, fileSize: 0, modified: .distantPast, added: .distantPast)
+        }
+        let source = BrowserContentRefresh.Source(read: { _, _ in files }, searchUpdates: BrowserContentRefresh.Source.live.searchUpdates)
+        let browser = FileBrowser(initialDirectory: fixture.directory, settings: NotchSettings(defaults: fixture.defaults),
+                                  contentSource: source)
+        browser.reload()
+        try await waitUntil { browser.entries.count == 2000 }
+        let target = files[1999].id
+        browser.selectItems([target])
+        browser.filter = "Item-10"
+        browser.filter = "Item-1999"
+        #expect(browser.isFiltering && browser.listing.entries.isEmpty && browser.selection.isEmpty)
+        try await waitUntil { !browser.isFiltering }
+        #expect(browser.listing.entries.map(\.id) == [target])
+        #expect(browser.selection == [target])
+        browser.selectItems([target, files[0].id])
+        #expect(browser.selection == [target])
+
+        files.removeLast()
+        browser.reload()
+        try await waitUntil { !browser.isLoading && !browser.isFiltering }
+        #expect(browser.displayedEntries.isEmpty && browser.selection.isEmpty)
+        browser.filter = "Item-1"
+        browser.filter = ""
+        await Task.yield()
+        #expect(!browser.isFiltering && browser.displayedEntries.count == 1999)
     }
 
     @Test func wideListRestoresNarrowedColumnsAfterFolderNavigation() async throws {
@@ -2228,17 +2420,21 @@ struct ArchitectureRegressionTests {
         try await waitUntil { tabA.browser.entries.map(\.url.lastPathComponent) == [".secretA"] }
     }
 
-    @Test func clipboardImageThumbnailsAndDimensionsReuseCachedEntries() throws {
+    @Test func clipboardImageThumbnailsAndDimensionsReuseCachedEntries() async throws {
         let rep = try #require(NSBitmapImageRep(
             bitmapDataPlanes: nil, pixelsWide: 4, pixelsHigh: 3, bitsPerSample: 8, samplesPerPixel: 4,
             hasAlpha: true, isPlanar: false, colorSpaceName: .deviceRGB, bytesPerRow: 0, bitsPerPixel: 0
         ))
         let png = try #require(rep.representation(using: .png, properties: [:]))
         let id = ClipboardHistory.Row.ID.recorded(UUID())
-        let first = try #require(ClipboardImage.thumbnail(png, id: id, maxPixels: 32))
-        let second = try #require(ClipboardImage.thumbnail(png, id: id, maxPixels: 32))
+        #expect(ClipboardImage.cachedThumbnail(for: ClipboardImage.cacheKey(id, 32)) == nil)
+        let first = try #require(await ClipboardImage.shared.thumbnail(png, id: id, maxPixels: 32))
+        let second = try #require(await ClipboardImage.shared.thumbnail(png, id: id, maxPixels: 32))
         #expect(first === second)
-        #expect(ClipboardImage.dimensions(png, id: id) == "4 × 3")
+        #expect(ClipboardImage.cachedThumbnail(for: ClipboardImage.cacheKey(id, 32)) === first)
+        #expect(ClipboardImage.cachedThumbnail(for: ClipboardImage.cacheKey(id, 1000)) == nil)
+        #expect(await ClipboardImage.shared.thumbnail(Data(), id: .recorded(UUID()), maxPixels: 32) == nil)
+        #expect(await ClipboardImage.shared.dimensions(png, id: id) == "4 × 3")
     }
 
     @Test func doubleClickingOpensFoldersReliablyAcrossViewModesJitterAndGroupedRows() async throws {

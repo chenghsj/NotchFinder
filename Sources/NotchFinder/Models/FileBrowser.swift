@@ -91,8 +91,15 @@ final class FileBrowser {
     private(set) var destination: Destination { didSet { listingRevision &+= 1 } }
     private(set) var displayMode: FileDisplayMode
     @ObservationIgnored private var installedApplicationsFolder: URL?
+    @ObservationIgnored private var extractedItemsFolder: URL?
+    @ObservationIgnored private var pendingExtractedSelectionPaths: Set<String> = []
+    @ObservationIgnored private var activeExtractedSelection: Set<URL> = []
+    @ObservationIgnored var defaultApplicationBundleIdentifier: @Sendable (URL) -> String? =
+        ArchiveExtraction.defaultApplicationBundleIdentifier(for:)
+    @ObservationIgnored var openExternalURL: @MainActor (URL) -> Bool = { NSWorkspace.shared.open($0) }
+    @ObservationIgnored var trashLocation: FileTrash = .current
     private var lastFolder: URL
-    private(set) var entries: [FileEntry] = [] { didSet { listingRevision &+= 1 } }
+    private(set) var entries: [FileEntry] = [] { didSet { updateFilter() } }
     private(set) var expandedFolders: [URL: [FileEntry]] = [:] { didSet { listingRevision &+= 1 } }
     private var inlineExpansions: Set<URL> = [] { didSet { listingRevision &+= 1 } }
     private(set) var inlineCollapseChange = 0
@@ -116,13 +123,20 @@ final class FileBrowser {
     @ObservationIgnored var onDirectoryChange: (() -> Void)?
     @ObservationIgnored var onPreview: (([FileEntry]) -> Void)?
     @ObservationIgnored var onConfirmDeletion: ((FileBrowser, TrashRemovalRequest.Selection, [TrashRemovalRequest]) -> Void)?
-    private(set) var selection: Set<URL> = []
+    private var selectedURLs: Set<URL> = []
+    private(set) var selection: Set<URL> {
+        get { isFiltering ? [] : selectedURLs }
+        set { selectedURLs = newValue }
+    }
+
+    private(set) var isFiltering = false
+    private var filteredEntries: [FileEntry]?
+    @ObservationIgnored private var filterTask: Task<Void, Never>?
     var filter = "" {
         didSet {
-            if filter != oldValue {
-                listingRevision &+= 1
-                pruneExpandedFolders()
-            }
+            guard filter != oldValue else { return }
+            updateFilter()
+            pruneExpandedFolders()
         }
     }
     var editText = ""
@@ -131,7 +145,7 @@ final class FileBrowser {
         didSet { listingRevision &+= 1 }
     }
     private var listingRevision: UInt64 = 0
-    @ObservationIgnored private var cachedListing: (key: ListingCacheKey, value: FileListing)?
+    @ObservationIgnored private var cachedListing: (key: ListingCacheKey, value: FileListing, selectableIDs: Set<URL>?)?
     @ObservationIgnored var recentCompatibleApplications: (urls: [URL], expires: ContinuousClock.Instant, apps: [CompatibleApplication])?
     @ObservationIgnored private(set) var openGeneration: UInt64 = 0
 
@@ -196,20 +210,50 @@ final class FileBrowser {
         return chain.reversed()
     }
 
-    var displayedEntries: [FileEntry] {
+    deinit { filterTask?.cancel() }
+
+    var displayedEntries: [FileEntry] { filteredEntries ?? entries }
+
+    private func updateFilter() {
+        filterTask?.cancel()
+        filterTask = nil
+        listingRevision &+= 1
         let query = filter.trimmingCharacters(in: .whitespacesAndNewlines)
-        guard !query.isEmpty else { return entries }
-        return entries.filter { entry in
-            if entry.name.localizedStandardContains(query) { return true }
-            let filename = entry.url.lastPathComponent
-            if filename != entry.name && filename.localizedStandardContains(query) { return true }
-            return entry.tags.contains { $0.name.localizedStandardContains(query) }
+        guard !query.isEmpty else {
+            filteredEntries = nil
+            isFiltering = false
+            return
+        }
+        // Small folders can update within the same input event.
+        guard entries.count > 512 else {
+            filteredEntries = entries.filter { $0.matches(query) }
+            isFiltering = false
+            return
+        }
+        isFiltering = true
+        filteredEntries = []
+        filterTask = Task.detached(priority: .userInitiated) { [weak self, entries] in
+            var matches: [FileEntry] = []
+            for entry in entries {
+                guard !Task.isCancelled else { return }
+                if entry.matches(query) { matches.append(entry) }
+            }
+            await self?.finishFiltering(matches)
         }
     }
 
-    var listing: FileListing {
+    private func finishFiltering(_ matches: [FileEntry]) {
+        guard !Task.isCancelled else { return }
+        filterTask = nil
+        filteredEntries = matches
+        isFiltering = false
+        listingRevision &+= 1
+        pruneExpandedFolders()
+    }
+
+    private var listingCacheKey: ListingCacheKey {
         let currentMode = settings.displayMode(for: destination)
-        let key = ListingCacheKey(
+        return ListingCacheKey(
             revision: listingRevision,
             displayMode: currentMode,
             fileSort: settings.fileSort,
@@ -219,11 +263,15 @@ final class FileBrowser {
             loadingFolders: currentMode == .columns ? contentRefresh.loadingFolders : [],
             locale: L10n.locale
         )
+    }
+
+    var listing: FileListing {
+        let key = listingCacheKey
         if let cachedListing, cachedListing.key == key {
             return cachedListing.value
         }
         let computed = FileListing(browser: self, settings: settings)
-        cachedListing = (key, computed)
+        cachedListing = (key, computed, nil)
         return computed
     }
 
@@ -258,15 +306,25 @@ final class FileBrowser {
     }
 
     func selectItems(_ items: Set<URL>) {
+        guard !isFiltering else { return }
         guard !items.isEmpty else {
             if !selection.isEmpty { selection = [] }
             return
         }
-        let visibleItems = FileListing(browser: self, settings: settings, inDisplayOrder: false).visibleSelection(items)
+        let visibleItems: Set<URL>
+        if let cached = cachedListing, cached.key == listingCacheKey {
+            let ids = cached.selectableIDs ?? cached.value.selectableIDs
+            if cached.selectableIDs == nil { cachedListing?.selectableIDs = ids }
+            visibleItems = items.intersection(ids)
+        } else {
+            // Selection may precede the first render. Avoid sorting just to check membership.
+            visibleItems = FileListing(browser: self, settings: settings, inDisplayOrder: false).visibleSelection(items)
+        }
         if selection != visibleItems { selection = visibleItems }
     }
 
     func selectAll() {
+        guard !isFiltering else { return }
         let listing = self.listing
         if listing.displayMode == .columns {
             selectColumnItems(Set(listing.entries(in: activeColumn).map(\.id)), in: activeColumn)
@@ -412,11 +470,11 @@ final class FileBrowser {
         else { navigate(to: target) }
     }
 
-    private func navigate(to target: Destination) {
+    private func navigate(to target: Destination, preservingExtractedSelection: Bool = false) {
         guard target != destination else { return }
         backHistory.append(destination)
         forwardHistory.removeAll()
-        load(target)
+        load(target, preservingExtractedSelection: preservingExtractedSelection)
     }
 
     func goBack() {
@@ -466,21 +524,43 @@ final class FileBrowser {
     }
 
     func open(_ entry: FileEntry) {
-        recordOpen()
-        if entry.isFolder {
-            navigate(to: entry.url)
-        } else {
-            openError = NSWorkspace.shared.open(entry.url) ? nil : L10n.text("無法開啟「%@」", String(describing: entry.name))
-        }
+        openEntries([entry])
     }
 
     func openItems(_ items: Set<URL>) {
         let chosen = entries(matching: items)
+        openEntries(chosen)
+    }
+
+    private func openEntries(_ chosen: [FileEntry]) {
         guard !chosen.isEmpty else { return }
-        if chosen.count == 1, let item = chosen.first { open(item); return }
+        if chosen.count == 1, let item = chosen.first, item.isFolder {
+            recordOpen()
+            navigate(to: item.url)
+            return
+        }
         recordOpen()
-        for item in chosen where !NSWorkspace.shared.open(item.url) {
+        let trashDirectory = sidebar.trashDirectory
+        let resolveDefaultApp = defaultApplicationBundleIdentifier
+        var archivesToExtract: [FileEntry] = []
+        var externalItems: [FileEntry] = []
+        for item in chosen {
+            if !item.isFolder,
+               ArchiveExtraction.shouldExtractInPlace(
+                   item.url,
+                   trashDirectory: trashDirectory,
+                   defaultApplicationBundleID: resolveDefaultApp
+               ) {
+                archivesToExtract.append(item)
+            } else {
+                externalItems.append(item)
+            }
+        }
+        for item in externalItems where !openExternalURL(item.url) {
             openError = L10n.text("無法開啟「%@」", String(describing: item.name))
+        }
+        if !archivesToExtract.isEmpty {
+            extractArchives(archivesToExtract)
         }
     }
 
@@ -510,7 +590,7 @@ final class FileBrowser {
             openError = nil
         }
         contentRefresh.setActive(active, includeHidden: showsHidden, revalidation: revalidation)
-        if active { _ = visitInstalledApplicationsFolder() }
+        if active { _ = visitPendingDestinationFolder() }
     }
 
     func beginEditing(_ request: BrowserEdit) {
@@ -630,11 +710,38 @@ final class FileBrowser {
         if destination == source && source != .folder(folder) { installedApplicationsFolder = folder }
     }
 
-    private func visitInstalledApplicationsFolder() -> Bool {
-        guard let folder = installedApplicationsFolder else { return false }
-        installedApplicationsFolder = nil
-        navigate(to: folder)
-        return true
+    nonisolated static func canonicalSelectionPath(_ url: URL) -> String {
+        url.deletingLastPathComponent()
+            .resolvingSymlinksInPath()
+            .standardizedFileURL
+            .appendingPathComponent(url.lastPathComponent, isDirectory: false)
+            .path
+    }
+
+    func revealAfterExtraction(from source: Destination, items: [URL]) {
+        guard !items.isEmpty, destination == source else { return }
+        pendingExtractedSelectionPaths = Set(items.map(Self.canonicalSelectionPath))
+        activeExtractedSelection = []
+        if !isBrowsingFolder, let first = items.first {
+            let folder = Self.canonicalFolderURL(first.deletingLastPathComponent())
+            if source != .folder(folder) {
+                extractedItemsFolder = folder
+            }
+        }
+    }
+
+    private func visitPendingDestinationFolder() -> Bool {
+        if let folder = installedApplicationsFolder {
+            installedApplicationsFolder = nil
+            navigate(to: folder)
+            return true
+        }
+        if let folder = extractedItemsFolder {
+            extractedItemsFolder = nil
+            navigate(to: .folder(folder), preservingExtractedSelection: true)
+            return true
+        }
+        return false
     }
 
     func receive(_ result: FileOperationHistory.Completion) {
@@ -643,7 +750,7 @@ final class FileBrowser {
             if let warning { showOperationMessage(warning) }
             return
         }
-        if !visitInstalledApplicationsFolder() { reload() }
+        if !visitPendingDestinationFolder() { reload() }
         showOperationMessage(result.message)
     }
 
@@ -671,9 +778,12 @@ final class FileBrowser {
             case .failure(let error):
                 entries = []
                 readError = error.localizedDescription
+                pendingExtractedSelectionPaths.removeAll()
+                activeExtractedSelection.removeAll()
             }
             pruneExpandedFolders()
             isLoading = false
+            applyPendingExtractedSelection(fromRoot: true)
         case .folder(let folder, let result):
             switch result {
             case .success(let children):
@@ -688,10 +798,40 @@ final class FileBrowser {
                 openError = L10n.text("無法展開「%@」：%@", name(for: folder), error.localizedDescription)
             }
             pruneExpandedFolders()
+            applyPendingExtractedSelection(fromRoot: false)
+        }
+    }
+
+    private func applyPendingExtractedSelection(fromRoot: Bool) {
+        guard !pendingExtractedSelectionPaths.isEmpty else { return }
+        var matched: Set<URL> = []
+        for entry in entries where pendingExtractedSelectionPaths.remove(Self.canonicalSelectionPath(entry.url)) != nil {
+            matched.insert(entry.id)
+        }
+        for children in expandedFolders.values {
+            for entry in children where pendingExtractedSelectionPaths.remove(Self.canonicalSelectionPath(entry.url)) != nil {
+                matched.insert(entry.id)
+            }
+        }
+        if !matched.isEmpty {
+            activeExtractedSelection.formUnion(matched)
+            if displayMode == .columns,
+               let column = FileListing.Column(folder: activeColumn, browser: self),
+               !column.matchingIDs(activeExtractedSelection).isEmpty {
+                selectColumnItems(activeExtractedSelection, in: activeColumn)
+            } else {
+                selectItems(activeExtractedSelection)
+            }
+        }
+        let awaitsExpandedChildren = fromRoot ? !expandedFolders.isEmpty : !contentRefresh.loadingFolders.isEmpty
+        if pendingExtractedSelectionPaths.isEmpty || (!isLoading && !awaitsExpandedChildren) {
+            pendingExtractedSelectionPaths.removeAll()
+            activeExtractedSelection.removeAll()
         }
     }
 
     private func pruneExpandedFolders() {
+        guard !isFiltering else { return }
         if !inlineExpansions.isEmpty {
             let listEntries = outline.rows(from: entries)
             inlineExpansions.formIntersection(listEntries.lazy.filter(\.canExpand).map(\.url))
@@ -737,8 +877,13 @@ final class FileBrowser {
         if !fileIconsEnabled { fileIconsEnabled = true }
     }
 
-    private func load(_ target: Destination, readWhenInactive: Bool = true) {
+    private func load(_ target: Destination, readWhenInactive: Bool = true, preservingExtractedSelection: Bool = false) {
         installedApplicationsFolder = nil
+        extractedItemsFolder = nil
+        if !preservingExtractedSelection {
+            pendingExtractedSelectionPaths.removeAll()
+            activeExtractedSelection.removeAll()
+        }
         let wasGrouped = groupsFilesByAddedDate
         if showsRecentItems != (target == .recentItems) { tableSort = nil }
         if case .folder(let folder) = target { lastFolder = folder }

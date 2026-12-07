@@ -36,6 +36,13 @@ struct FileEntry: Identifiable, Equatable, Sendable {
     var lastUsed = Date.distantPast
     var tags: [FileTag] = []
 
+    func matches(_ query: String) -> Bool {
+        if name.localizedStandardContains(query) { return true }
+        let filename = url.lastPathComponent
+        if filename != name && filename.localizedStandardContains(query) { return true }
+        return tags.contains { $0.name.localizedStandardContains(query) }
+    }
+
     var id: URL { url }
     var kind: String { fileKind.title }
     var canExpand: Bool { isFolder && !isSymbolicLink }

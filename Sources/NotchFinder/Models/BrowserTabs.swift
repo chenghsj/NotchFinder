@@ -116,6 +116,9 @@ final class BrowserTabs {
                                   settings: settings, contentSource: contentSource, fileHistory: fileHistory)
         browser.onPreview = active.browser.onPreview
         browser.onConfirmDeletion = active.browser.onConfirmDeletion
+        browser.defaultApplicationBundleIdentifier = active.browser.defaultApplicationBundleIdentifier
+        browser.openExternalURL = active.browser.openExternalURL
+        browser.trashLocation = active.browser.trashLocation
         trackLocation(of: browser)
         let tab = Tab(browser: browser)
         items.append(tab)
