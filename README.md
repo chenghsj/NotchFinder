@@ -70,9 +70,10 @@ Release builds archive the app's dSYM separately in `dist/symbols/`. Keep the dS
 
 ### Prepare a signed update
 
-1. Run `./script/build_and_run.sh --build` with `NOTCH_FINDER_BUILD_CONFIGURATION=release`, the release version in `NOTCH_FINDER_VERSION`, and a `NOTCH_FINDER_BUILD_NUMBER` higher than the last published build. Name the packaged DMG `NotchFinder-VERSION-arm64.dmg` for an Apple Silicon build.
-2. From the release maintainer's Mac, run `SPARKLE_BIN_DIR=/path/to/sparkle/bin bash script/sign_preview_update.sh dist/NotchFinder-VERSION-arm64.dmg`. Use the signing tools from the pinned Sparkle release. The script verifies the published feed on GitHub and checks the build inside the DMG against its highest build number. It then uses the `local.notchfinder.preview` key in the login Keychain to sign the DMG and the new `updates/preview.xml` feed.
-3. Create a draft GitHub Release for the matching tag. Run the upload command printed by the signing script to attach the versioned DMG, its `.sig` file, and the identical `NotchFinder-arm64.dmg` used by the latest download link. Publish the release, then publish the generated `updates/preview.xml` on `main`.
+1. Commit the release version bump, tag `vVERSION`, and push both `main` and `vVERSION` to GitHub so the `CI` workflow runs on the tagged commit.
+2. Run `./script/build_and_run.sh --build` from that clean tagged checkout with `NOTCH_FINDER_BUILD_CONFIGURATION=release`, the release version in `NOTCH_FINDER_VERSION`, and a `NOTCH_FINDER_BUILD_NUMBER` higher than the last published build. Name the packaged DMG `NotchFinder-VERSION-arm64.dmg` for an Apple Silicon build.
+3. From the release maintainer's Mac, run `SPARKLE_BIN_DIR=/path/to/sparkle/bin bash script/sign_preview_update.sh dist/NotchFinder-VERSION-arm64.dmg` with GitHub CLI (`gh`) authenticated. Use the signing tools from the pinned Sparkle release. The script waits for and verifies a passing GitHub Actions `CI` run on `vVERSION`, verifies the published feed on GitHub, and checks the build inside the DMG against its highest build number. It then uses the `local.notchfinder.preview` key in the login Keychain to sign the DMG and the new `updates/preview.xml` feed.
+4. Create a draft GitHub Release for the matching tag. Run the upload command printed by the signing script to attach the versioned DMG, its `.sig` file, and the identical `NotchFinder-arm64.dmg` used by the latest download link. Publish the release, then publish the generated `updates/preview.xml` on `main`.
 
 ### Symbolicate a crash report
 
