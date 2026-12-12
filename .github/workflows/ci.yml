@@ -1,4 +1,5 @@
 name: CI
+run-name: ${{ github.ref_type == 'tag' && format('CI {0}', github.ref) || '' }}
 
 on:
   pull_request:
@@ -24,6 +25,9 @@ jobs:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
+
+      - name: Test release CI selection
+        run: /usr/bin/python3 -B script/test_release_ci.py
 
       - name: Run Swift tests
         timeout-minutes: 10

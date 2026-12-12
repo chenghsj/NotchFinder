@@ -4,9 +4,97 @@ import Foundation
 import Testing
 @testable import NotchFinder
 
-@Suite(.serialized)
-@MainActor
-struct ArchiveExtractionTests {
+extension AppKitTests.ArchiveExtractionTests {
+    @Test func missingZip64DirectoryRecordReturnsAnError() throws {
+        let fixture = try ArchiveTestWorkspace()
+        defer { fixture.cleanUp() }
+        let archive = fixture.directory.appending(path: "incomplete.zip")
+        // Only the ZIP64 locator and legacy end record survived.
+        var tail = Data(count: 42)
+        tail[0..<4] = Data([0x50, 0x4b, 0x06, 0x07])
+        tail[20..<24] = Data([0x50, 0x4b, 0x05, 0x06])
+        tail[32..<40] = Data(repeating: 0xff, count: 8)
+        try tail.write(to: archive)
+        #expect(throws: LocalFileOperations.Failure.self) { try ArchiveExtraction.isEncryptedZip(at: archive) }
+    }
+
+    @Test func concatenatedXZRequiresEveryStreamToFinish() throws {
+        let fixture = try ArchiveTestWorkspace()
+        defer { fixture.cleanUp() }
+        let first = Data(repeating: 65, count: 100_000)
+        let second = Data("end".utf8)
+        let a = try (first as NSData).compressed(using: .lzma) as Data
+        let b = try (second as NSData).compressed(using: .lzma) as Data
+        // Include an unpadded pair and a header split across the 64 KiB input boundary.
+        for padding in [0, 65_536 - a.count - 4, 65_536 - a.count] {
+            let archive = fixture.directory.appending(path: "sample-\(padding).xz")
+            try (a + Data(repeating: 0, count: padding) + b + Data(count: 4)).write(to: archive)
+            guard case .extracted(let url, _) = try ArchiveExtraction.extract(archive) else {
+                Issue.record("Expected in-place XZ extraction")
+                return
+            }
+            let bytes = try Data(contentsOf: url)
+            #expect(bytes.count == first.count + second.count)
+            #expect(bytes.suffix(second.count) == second)
+        }
+        let corrupt = fixture.directory.appending(path: "incomplete.xz")
+        for tail in [Data(b.dropLast()), Data(count: 3), Data("invalid".utf8)] {
+            try (a + tail).write(to: corrupt)
+            #expect(throws: (any Error).self) { try ArchiveExtraction.extract(corrupt) }
+            #expect(!FileManager.default.fileExists(atPath: corrupt.deletingPathExtension().path))
+        }
+    }
+
+    @Test func queuedExpansionSelectsResultAfterLargeFolderSearch() async throws {
+        let fixture = try ArchiveTestWorkspace()
+        defer { fixture.cleanUp() }
+        let folder = try fixture.createFolder("Search")
+        let archive = folder.appending(path: "Report.txt.xz")
+        try ((Data("report".utf8) as NSData).compressed(using: .lzma) as Data).write(to: archive)
+        for i in 0..<512 { try Data().write(to: folder.appending(path: "other-\(i)")) }
+        let browser = FileBrowser(initialDirectory: folder, settings: NotchSettings(defaults: fixture.defaults))
+        browser.defaultApplicationBundleIdentifier = { _ in ArchiveExtraction.archiveUtilityBundleIdentifier }
+        browser.openExternalURL = { _ in Issue.record("Unexpected external open"); return false }
+        browser.reload()
+        try await waitUntil { !browser.isLoading }
+        browser.filter = "Report"
+        try await waitUntil { !browser.isFiltering }
+        let file = try #require(browser.displayedEntries.first)
+        browser.selectItems([file.id])
+        let finish = try #require(browser.fileHistory.reserve(from: browser))
+        browser.openItems([file.id])
+        #expect(!FileManager.default.fileExists(atPath: archive.deletingPathExtension().path))
+        finish { .files(nil) }
+        try await waitUntil { !browser.isUpdatingFiles && !browser.isLoading && !browser.isFiltering }
+        #expect(browser.displayedEntries.count == 2)
+        #expect(browser.selection.map(\.lastPathComponent) == ["Report.txt"])
+        #expect(browser.fileHistory.canReplay(.undo))
+    }
+
+    @Test func queuedExpansionRejectsAReplacementAndDelaysQuit() async throws {
+        let fixture = try ArchiveTestWorkspace()
+        defer { fixture.cleanUp() }
+        let archive = fixture.directory.appending(path: "sample.xz")
+        let data = try (Data("test".utf8) as NSData).compressed(using: .lzma) as Data
+        try data.write(to: archive)
+        let browser = FileBrowser(initialDirectory: fixture.directory, settings: NotchSettings(defaults: fixture.defaults))
+        browser.defaultApplicationBundleIdentifier = { _ in ArchiveExtraction.archiveUtilityBundleIdentifier }
+        browser.reload()
+        try await waitUntil { !browser.isLoading }
+        let file = try #require(browser.entries.first)
+        let finish = try #require(browser.fileHistory.reserve(from: browser))
+        browser.open(file)
+        try FileManager.default.moveItem(at: archive, to: fixture.directory.appending(path: "old.xz"))
+        try data.write(to: archive)
+        var errorAtQuit: String?
+        var replied = false
+        #expect(browser.fileHistory.deferQuitIfRunning { errorAtQuit = browser.openError; replied = true })
+        finish { .files(nil) }
+        try await waitUntil { replied }
+        #expect(errorAtQuit != nil)
+        #expect(!FileManager.default.fileExists(atPath: archive.deletingPathExtension().path))
+    }
+
     @Test func extractsSingleAndMultiItemZipPreservingAppleDoubleMetadataAndCollisionSafety() throws {
         let fixture = try ArchiveTestWorkspace()
         defer { fixture.cleanUp() }
@@ -312,6 +400,8 @@ struct ArchiveExtractionTests {
         browser.openItems([corruptEntry.id])
         try await waitUntil { browser.openError != nil && !browser.isUpdatingFiles }
         #expect(externallyOpened.isEmpty)
+        let summary = try #require(browser.openError?.components(separatedBy: "\n").first)
+        #expect(summary == L10n.text("無法解壓縮「%@」", corruptZip.lastPathComponent))
 
         // 6. Opening an archive from Recent Items navigates Notch Finder to its folder and selects the extracted item
         externallyOpened.removeAll()

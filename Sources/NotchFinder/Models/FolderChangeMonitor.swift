@@ -1,6 +1,31 @@
 import CoreServices
 import Foundation
 
+// A directory vnode reports entry changes even when delivery of the recursive
+// FSEvents stream is delayed. FSEvents still covers file edits and metadata.
+final class DirectoryEntryMonitor {
+    private let source: DispatchSourceFileSystemObject
+
+    @MainActor
+    init?(folder: URL, changed: @escaping @MainActor (_ invalidated: Bool) -> Void) {
+        let fd = open(folder.path, O_EVTONLY | O_DIRECTORY | O_CLOEXEC)
+        guard fd >= 0 else { return nil }
+        let invalidations: DispatchSource.FileSystemEvent = [.rename, .delete, .revoke]
+        source = DispatchSource.makeFileSystemObjectSource(
+            fileDescriptor: fd, eventMask: invalidations.union(.write), queue: .main
+        )
+        source.setCancelHandler { close(fd) }
+        source.setEventHandler { [weak self] in
+            guard let self else { return }
+            let invalidated = !source.data.isDisjoint(with: invalidations)
+            MainActor.assumeIsolated { changed(invalidated) }
+        }
+        source.activate()
+    }
+
+    deinit { source.cancel() }
+}
+
 final class FolderChangeMonitor {
     private final class Receiver {
         let receive: @MainActor ([String], Bool) -> Void

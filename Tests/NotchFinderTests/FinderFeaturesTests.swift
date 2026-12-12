@@ -4,10 +4,37 @@ import Foundation
 import Testing
 @testable import NotchFinder
 
-// These tests share AppKit and FileIconCache state on the main run loop.
-@Suite(.serialized)
-@MainActor
-struct FinderFeaturesTests {
+extension AppKitTests.FinderFeaturesTests {
+    @Test func permanentRemovalForgetsOnlyDeletedTrashOrigins() throws {
+        let fixture = try FeatureTestWorkspace()
+        defer { fixture.cleanUp() }
+        let trash = try fixture.createFolder("Trash")
+        let location = FileTrash.isolated(trash)
+        func move(_ name: String) throws -> URL {
+            let item = fixture.directory.appending(path: name)
+            try Data([1]).write(to: item)
+            return try location.move(item)
+        }
+        let removed = try move("removed")
+        let kept = try move("kept")
+        let removedKey = try #require(FileTrash.originKeys(for: removed))
+        let keptKey = try #require(FileTrash.originKeys(for: kept))
+        try LocalFileOperations.deleteConfirmed(LocalFileOperations.deletionRequests(for: [removed]), trashDirectory: trash)
+        #expect(location.originIndex().originalURL(for: removed, keys: removedKey) == nil)
+        #expect(location.originalURL(for: kept)?.lastPathComponent == "kept")
+        let locked = try move("locked")
+        try #require(chflags(locked.path, UInt32(UF_IMMUTABLE)) == 0)
+        defer { _ = chflags(locked.path, 0) }
+        #expect(throws: LocalFileOperations.Failure.self) {
+            try LocalFileOperations.emptyTrash(at: trash) { _ in throw CocoaError(.userCancelled) }
+        }
+        #expect(location.originIndex().originalURL(for: kept, keys: keptKey) == nil)
+        #expect(location.originalURL(for: locked)?.lastPathComponent == "locked")
+        try #require(chflags(locked.path, 0) == 0)
+        try LocalFileOperations.emptyTrash(at: trash)
+        #expect(!FileManager.default.fileExists(atPath: fixture.directory.appending(path: ".notchfinder-trash-origins.plist").path))
+    }
+
     @Test func duplicateTagsPutBackAndDeleteImmediatelySupportUndoRedoAndTrashIsolation() async throws {
         let fixture = try FeatureTestWorkspace()
         defer { fixture.cleanUp() }

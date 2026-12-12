@@ -2,8 +2,27 @@ import AppKit
 import Testing
 @testable import NotchFinder
 
-@MainActor
-struct ClipboardHistoryStoreTests {
+extension AppKitTests.ClipboardHistoryStoreTests {
+    @Test func deletingPreviewBeforeNextSampleDoesNotSuppressNewCopy() throws {
+        let fixture = try Fixture()
+        defer { fixture.cleanUp() }
+        let board = NSPasteboard.withUniqueName()
+        defer { board.releaseGlobally() }
+        let history = ClipboardHistory(pasteboard: board, defaults: fixture.defaults, storageURL: fixture.archive)
+        history.setPreviewVisible(true)
+        try #require(ClipboardContents.text("A").write(to: board))
+        history.setRecording(true)
+        defer { history.setRecording(false); history.setPreviewVisible(false) }
+        let previous = try #require(history.timeline.rows.first)
+        try #require(ClipboardContents.text("B").write(to: board))
+        history.delete(previous)
+        history.sample(allowPrompt: true)
+        history.sample(allowPrompt: true)
+        #expect(history.timeline.current?.contents == .text("B"))
+        history.finishSaving()
+        #expect(try ClipboardHistoryStore(url: fixture.archive).load().entries.map(\.contents) == [.text("B")])
+    }
+
     @Test func clipboardSearchPublishesOnlyMatchesForTheCurrentQueryAndRows() async throws {
         let text = ClipboardHistory.Row.recorded(.init(copiedAt: .now, contents: .text("Café near home")))
         let file = ClipboardHistory.Row.current(.init(contents: .files([URL(filePath: "/tmp/CAFE.pdf")]), changeCount: 1))

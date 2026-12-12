@@ -3,9 +3,7 @@ import Carbon.HIToolbox
 import Testing
 @testable import NotchFinder
 
-@Suite(.serialized)
-@MainActor
-struct FolderPreviewPanelTests {
+extension AppKitTests.FolderPreviewPanelTests {
     @Test func spaceReopensFolderPreviewDuringClose() async throws {
         guard !NSWorkspace.shared.accessibilityDisplayShouldReduceMotion else { return }
         let preview = makePreview()

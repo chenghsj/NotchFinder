@@ -26,7 +26,7 @@ final class FileOperationHistory {
     }
 
     @ObservationIgnored private var pendingQuit: (() -> Void)?
-    @ObservationIgnored private var waitingOperations: [CheckedContinuation<Void, Never>] = []
+    @ObservationIgnored private var waitingOperations: [@MainActor () -> Void] = []
 
     func deferQuitIfRunning(_ reply: @escaping () -> Void) -> Bool {
         guard isRunning else { return false }
@@ -76,10 +76,23 @@ final class FileOperationHistory {
         return { [self] operation in
             guard !started else { return }
             started = true
-            Task {
-                let result = await operation()
-                finish(result, from: origin)
-            }
+            start(operation, from: origin)
+        }
+    }
+
+    // Archive opens remain available during other operations, including in another tab.
+    func enqueue(from origin: FileBrowser, _ operation: @escaping Operation) {
+        if let execute = reserve(from: origin) {
+            execute(operation)
+        } else {
+            waitingOperations.append { [self] in start(operation, from: origin) }
+        }
+    }
+
+    private func start(_ operation: @escaping Operation, from origin: FileBrowser) {
+        Task {
+            let result = await operation()
+            finish(result, from: origin)
         }
     }
 
@@ -87,7 +100,9 @@ final class FileOperationHistory {
     func performWhenAvailable(from origin: FileBrowser, _ operation: @MainActor () async -> Completion?) async {
         guard !Task.isCancelled else { return }
         if isRunning {
-            await withCheckedContinuation { waitingOperations.append($0) }
+            await withCheckedContinuation { continuation in
+                waitingOperations.append { continuation.resume() }
+            }
         } else {
             isRunning = true
         }
@@ -113,7 +128,7 @@ final class FileOperationHistory {
             else { origin.receive(result) }
         }
         if let next {
-            next.resume()
+            next()
         } else if !isRunning {
             let reply = pendingQuit
             pendingQuit = nil

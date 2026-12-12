@@ -223,11 +223,11 @@ final class ClipboardHistory {
         guard case .recorded(let target) = row,
               let index = entries.firstIndex(where: { $0.id == target.id }) else { return }
         let removed = entries.remove(at: index)
-        if currentSnapshot?.contents == removed.contents {
-            let count = pasteboard.changeCount
+        if let snapshot = currentSnapshot, snapshot.contents == removed.contents {
+            // Another app may have copied something since the last sample.
             currentSnapshot = nil
-            recordedChangeCount = count
-            suppressedPreviewChangeCount = count
+            recordedChangeCount = snapshot.changeCount
+            suppressedPreviewChangeCount = snapshot.changeCount
         }
         persist()
         scheduleExpiration()

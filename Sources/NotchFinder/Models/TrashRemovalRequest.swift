@@ -23,11 +23,13 @@ struct TrashRemovalRequest: Sendable {
     struct Item: Sendable {
         let name: String
         let inode: ino_t
+        let originKeys: FileTrash.OriginKeys
         private let birth: timespec
 
         init(name: String, info: stat) {
             self.name = name
             inode = info.st_ino
+            originKeys = .init(name: name, info: info)
             birth = info.st_birthtimespec
         }
 

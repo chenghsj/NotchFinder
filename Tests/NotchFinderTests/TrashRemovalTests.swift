@@ -3,9 +3,7 @@ import Foundation
 import Testing
 @testable import NotchFinder
 
-@Suite(.serialized)
-@MainActor
-struct TrashRemovalTests {
+extension AppKitTests.TrashRemovalTests {
     @Test func permissionFailurePreservesOnlyTheRequestedItemsForRecovery() throws {
         let fixture = try TrashTestWorkspace()
         defer { fixture.cleanUp() }

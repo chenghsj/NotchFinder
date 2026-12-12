@@ -29,6 +29,12 @@ enum FileTrash: Sendable {
         }
     }
 
+    // The app uses its configured Trash. Tests can supply a separate, isolated
+    // Trash root to the same path-based removal operations.
+    static func originStore(forTrashRoot root: URL) -> Self {
+        current.directory?.standardizedFileURL.path == root.standardizedFileURL.path ? current : .isolated(root)
+    }
+
     private var originsURL: URL {
         switch self {
         case .system:
@@ -46,6 +52,12 @@ enum FileTrash: Sendable {
     struct OriginKeys {
         let entry: String
         let legacy: String?
+
+        init(name: String, info: stat) {
+            let identity = "\(info.st_dev):\(info.st_ino):\(info.st_birthtimespec.tv_sec):\(info.st_birthtimespec.tv_nsec)"
+            entry = identity + "/" + name
+            legacy = info.st_mode & S_IFMT == S_IFDIR || info.st_nlink == 1 ? identity : nil
+        }
     }
 
     static func originKeys(for item: URL) -> OriginKeys? {
@@ -55,10 +67,7 @@ enum FileTrash: Sendable {
             return lstat(path, &info) == 0
         }
         guard ok else { return nil }
-        let identity = "\(info.st_dev):\(info.st_ino):\(info.st_birthtimespec.tv_sec):\(info.st_birthtimespec.tv_nsec)"
-        let legacyIsUnambiguous = info.st_mode & S_IFMT == S_IFDIR || info.st_nlink == 1
-        return OriginKeys(entry: identity + "/" + item.lastPathComponent,
-                          legacy: legacyIsUnambiguous ? identity : nil)
+        return OriginKeys(name: item.lastPathComponent, info: info)
     }
 
     fileprivate struct Origin: Equatable, Sendable {
@@ -86,6 +95,21 @@ enum FileTrash: Sendable {
     }
 
     func originalURL(for item: URL) -> URL? { originIndex().originalURL(for: item) }
+
+    // Recheck the pinned directory even after partial failure or an authorization retry.
+    func forgetRemovedOrigins(_ items: [TrashRemovalRequest.Item], in descriptor: Int32, matching snapshot: OriginIndex) {
+        guard !snapshot.records.isEmpty else { return }
+        let removed = items.compactMap { item -> OriginKeys? in
+            let keys = item.originKeys
+            guard snapshot.records[keys.entry] != nil || keys.legacy.flatMap({ snapshot.records[$0] }) != nil else {
+                return nil
+            }
+            var info = stat()
+            guard fstatat(descriptor, item.name, &info, AT_SYMLINK_NOFOLLOW) != 0, errno == ENOENT else { return nil }
+            return keys
+        }
+        forgetOrigins(removed, matching: snapshot)
+    }
 
     func forgetOrigins(_ removed: [OriginKeys], matching snapshot: OriginIndex? = nil) {
         guard !removed.isEmpty else { return }

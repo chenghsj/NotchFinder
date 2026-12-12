@@ -2,8 +2,7 @@ import Foundation
 import Testing
 @testable import NotchFinder
 
-@MainActor
-struct FilePreviewSessionTests {
+extension AppKitTests.FilePreviewSessionTests {
     @Test(arguments: [false, true])
     func lateNativeReleaseHonorsTheLatestSelectionAndDismissal(dismiss: Bool) async throws {
         let windows = PreviewWindows()

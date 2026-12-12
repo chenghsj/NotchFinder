@@ -3,9 +3,7 @@ import Foundation
 import Testing
 @testable import NotchFinder
 
-@Suite(.serialized)
-@MainActor
-struct DockIconVisibilityTests {
+extension AppKitTests.DockIconVisibilityTests {
     @Test func reopenDuringStartupPreservesTheRequestedWindow() {
         let app = NSApplication.shared
         let delegate = AppDelegate()

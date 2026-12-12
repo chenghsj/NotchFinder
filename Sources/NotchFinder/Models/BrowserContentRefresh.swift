@@ -33,6 +33,7 @@ final class BrowserContentRefresh {
     @ObservationIgnored private let fileOperationInProgress: () -> Bool
     @ObservationIgnored private var expandedFolders: Set<URL> = []
     @ObservationIgnored private var folderMonitor: FolderChangeMonitor?
+    @ObservationIgnored private var entryMonitors: [URL: DirectoryEntryMonitor] = [:]
     @ObservationIgnored private var watchedFolders: Set<URL> = []
     @ObservationIgnored private var watchID: UUID?
     @ObservationIgnored private var pendingFolders: Set<URL> = []
@@ -209,6 +210,7 @@ final class BrowserContentRefresh {
         case .tag: expandedFolders
         case .recentItems: []
         }
+        updateEntryMonitors(for: roots.union(expandedFolders))
         guard roots != watchedFolders else { return }
         let retained = watchedFolders.intersection(roots)
         if roots.isEmpty {
@@ -227,9 +229,32 @@ final class BrowserContentRefresh {
         scheduleRefresh()
     }
 
+    private func updateEntryMonitors(for folders: Set<URL>) {
+        // Bound open descriptors even for very wide outlines. Keep existing
+        // watches alive while a sibling is expanded or collapsed.
+        for folder in Array(entryMonitors.keys) where !folders.contains(folder) {
+            entryMonitors[folder] = nil
+        }
+        func watch(_ folder: URL) {
+            guard entryMonitors[folder] == nil else { return }
+            entryMonitors[folder] = DirectoryEntryMonitor(folder: folder) { [weak self] invalidated in
+                guard let self, active else { return }
+                if invalidated { entryMonitors[folder] = nil }
+                pendingFolders.insert(folder)
+                scheduleRefresh()
+            }
+        }
+        if case .folder(let root) = destination { watch(root) }
+        for folder in folders {
+            guard entryMonitors.count < 32 else { break }
+            watch(folder)
+        }
+    }
+
     private func stopWatching() {
         watchID = nil
         folderMonitor = nil
+        entryMonitors.removeAll()
         watchedFolders = []
         refreshTask?.cancel()
         refreshTask = nil

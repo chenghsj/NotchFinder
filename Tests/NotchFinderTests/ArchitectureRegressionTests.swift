@@ -6,10 +6,7 @@ import Testing
 import os
 @testable import NotchFinder
 
-// These tests share AppKit's main run loop while waiting for file and window updates.
-@Suite(.serialized)
-@MainActor
-struct ArchitectureRegressionTests {
+extension AppKitTests.ArchitectureRegressionTests {
     @Test func isolatedTrashKeepsCollisionsAndSupportsUndoRedoAndEmptying() throws {
         let fixture = try TestWorkspace()
         defer { fixture.cleanUp() }
@@ -1455,6 +1452,30 @@ struct ArchitectureRegressionTests {
         #expect(searchStreams.last?.0 == .tag("Project"))
     }
 
+    @Test func directoryEntryNotificationsCoverMissedStreamEventsAndStopWhenHidden() async throws {
+        let fixture = try TestWorkspace()
+        defer { fixture.cleanUp() }
+        let folder = try fixture.createFolder("Watched")
+        let browser = FileBrowser(initialDirectory: fixture.directory, settings: NotchSettings(defaults: fixture.defaults))
+        browser.setContentActive(true, revalidation: .immediately)
+        defer { browser.setContentActive(false, revalidation: .immediately) }
+        browser.setDisplayMode(.list)
+        try await waitUntil { !browser.isLoading }
+        let entry = try #require(browser.entries.first)
+        browser.toggleExpansion(of: entry, animateLayout: false)
+        try await waitUntil { !browser.isLoadingContents(of: entry.id) }
+        // The recursive FSEvents stream ignores the test process's own writes.
+        let file = folder.appending(path: "Added.txt")
+        try Data().write(to: file)
+        try await waitUntil { browser.expandedFolders[entry.id]?.map(\.name) == ["Added.txt"] }
+        try FileManager.default.removeItem(at: file)
+        try await waitUntil { browser.expandedFolders[entry.id]?.isEmpty == true }
+        browser.setContentActive(false, revalidation: .immediately)
+        try Data().write(to: file)
+        try await Task.sleep(for: .milliseconds(400))
+        #expect(browser.expandedFolders[entry.id]?.isEmpty == true)
+    }
+
     @Test func folderEventsRefreshOnlyAffectedExpansionsAndFullRescansRefreshAll() async throws {
         let fixture = try TestWorkspace()
         defer { fixture.cleanUp() }
@@ -2530,12 +2551,16 @@ struct ArchitectureRegressionTests {
             // AppKit can stop the current run loop when it reposts a synthetic mouse-down.
             // Dispatch inside a nested loop so SwiftPM continues running the remaining tests.
             let mode = CFRunLoopMode("NotchFinderTestMouseEvent" as CFString)
+            var delivered = false
             CFRunLoopPerformBlock(CFRunLoopGetCurrent(), mode.rawValue) {
                 panel.sendEvent(event)
+                delivered = true
                 CFRunLoopStop(CFRunLoopGetCurrent())
             }
             let result = CFRunLoopRunInMode(mode, 2, false)
-            #expect(result == .stopped)
+            // A timeout can win over stop while AppKit is handling an event synchronously.
+            // Verify delivery directly, then check the resulting navigation below.
+            #expect(delivered, "Event was not dispatched before the nested run loop returned \(result.rawValue)")
         }
 
         func postDoubleClick(at point: NSPoint, jitter1: CGFloat = 0, jitter2: CGFloat = 0,

@@ -2,9 +2,7 @@ import AppKit
 import Testing
 @testable import NotchFinder
 
-@Suite(.serialized)
-@MainActor
-struct NotchPanelHistoryTests {
+extension AppKitTests.NotchPanelHistoryTests {
 @Test func historyGesturesAndSideButtonsNavigateDisplayedTab() throws {
     let app = NSApplication.shared
     let windows = Set(app.windows.map(ObjectIdentifier.init))

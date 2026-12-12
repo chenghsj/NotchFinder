@@ -319,45 +319,70 @@ enum ArchiveExtraction {
             src_size: 0,
             state: nil
         )
-        guard compression_stream_init(&stream, COMPRESSION_STREAM_DECODE, COMPRESSION_LZMA) == COMPRESSION_STATUS_OK else {
-            throw failure(for: displayName, details: nil)
-        }
-        defer { compression_stream_destroy(&stream) }
-
         let chunkSize = 64 * 1024
         let dstBuffer = UnsafeMutablePointer<UInt8>.allocate(capacity: chunkSize)
         defer { dstBuffer.deallocate() }
 
+        var decoding = false
+        var completedStream = false
+        var padding = 0
+        defer { if decoding { compression_stream_destroy(&stream) } }
         while true {
             let inputChunk = try inHandle.read(upToCount: chunkSize) ?? Data()
             let isEOF = inputChunk.isEmpty
-            let finished: Bool = try inputChunk.withUnsafeBytes { rawInput in
-                stream.src_ptr = rawInput.bindMemory(to: UInt8.self).baseAddress ?? UnsafePointer<UInt8>(bitPattern: 1)!
-                stream.src_size = rawInput.count
+            if isEOF && !decoding {
+                guard completedStream, padding == 0 else { throw failure(for: displayName, details: nil) }
+                return
+            }
+            try inputChunk.withUnsafeBytes { rawInput in
+                let bytes = rawInput.bindMemory(to: UInt8.self)
+                var offset = 0
                 let flags = isEOF ? Int32(COMPRESSION_STREAM_FINALIZE.rawValue) : 0
 
-                while true {
+                repeat {
+                    if !decoding {
+                        // XZ permits concatenated streams separated or followed by groups of four zero bytes.
+                        if completedStream {
+                            while offset < bytes.count && bytes[offset] == 0 {
+                                padding = (padding + 1) % 4
+                                offset += 1
+                            }
+                            guard offset < bytes.count else { return }
+                            guard padding == 0, bytes[offset] == 0xFD else {
+                                throw failure(for: displayName, details: nil)
+                            }
+                        }
+                        guard compression_stream_init(&stream, COMPRESSION_STREAM_DECODE, COMPRESSION_LZMA) == COMPRESSION_STATUS_OK else {
+                            throw failure(for: displayName, details: nil)
+                        }
+                        decoding = true
+                    }
+                    stream.src_ptr = bytes.baseAddress?.advanced(by: offset) ?? UnsafePointer<UInt8>(dstBuffer)
+                    stream.src_size = bytes.count - offset
                     stream.dst_ptr = dstBuffer
                     stream.dst_size = chunkSize
                     let status = compression_stream_process(&stream, flags)
+                    let nextOffset = bytes.count - stream.src_size
                     let produced = chunkSize - stream.dst_size
                     if produced > 0 {
                         try outHandle.write(contentsOf: UnsafeBufferPointer(start: dstBuffer, count: produced))
                     }
                     switch status {
                     case COMPRESSION_STATUS_OK:
-                        if stream.src_size == 0 && (!isEOF || produced == 0) {
-                            return false
+                        guard nextOffset > offset || produced > 0 else {
+                            throw failure(for: displayName, details: nil)
                         }
                     case COMPRESSION_STATUS_END:
-                        return true
+                        compression_stream_destroy(&stream)
+                        decoding = false
+                        completedStream = true
                     default:
                         throw failure(for: displayName, details: nil)
                     }
-                }
+                    offset = nextOffset
+                } while offset < bytes.count || (isEOF && decoding)
             }
-            if finished { break }
-            if isEOF { throw failure(for: displayName, details: nil) }
+            if isEOF { return }
         }
     }
 
@@ -421,14 +446,15 @@ enum ArchiveExtraction {
         if (cdSize == 0xFFFF_FFFF || cdOffset == 0xFFFF_FFFF), eocd >= 20,
            readUInt32LE(tail, at: eocd - 20) == 0x07064B50 {
             let zip64Offset = readUInt64LE(tail, at: eocd - 12)
-            if zip64Offset <= UInt64(fileSize) - 56 {
-                var zip64Record = [UInt8](repeating: 0, count: 56)
-                if pread(fd, &zip64Record, 56, off_t(zip64Offset)) == 56,
-                   readUInt32LE(zip64Record, at: 0) == 0x06064B50 {
-                    cdSize = readUInt64LE(zip64Record, at: 40)
-                    cdOffset = readUInt64LE(zip64Record, at: 48)
-                }
+            var zip64Record = [UInt8](repeating: 0, count: 56)
+            let length = zip64Record.count
+            guard fileSize >= length, zip64Offset <= UInt64(fileSize) - UInt64(length),
+                  pread(fd, &zip64Record, length, off_t(zip64Offset)) == length,
+                  readUInt32LE(zip64Record, at: 0) == 0x06064B50 else {
+                throw failure(for: url.lastPathComponent, details: nil)
             }
+            cdSize = readUInt64LE(zip64Record, at: 40)
+            cdOffset = readUInt64LE(zip64Record, at: 48)
         }
 
         guard cdSize > 0,
@@ -685,9 +711,9 @@ enum ArchiveExtraction {
     }
 
     private static func failure(for archiveName: String, details: String?) -> LocalFileOperations.Failure {
-        if let details, !details.isEmpty {
-            return LocalFileOperations.Failure(L10n.text("無法解壓縮「%@」：%@", archiveName, details))
-        }
-        return LocalFileOperations.Failure(L10n.text("無法解壓縮「%@」", archiveName))
+        let summary = L10n.text("無法解壓縮「%@」", archiveName)
+        // The footer shows a single localized line. Its tooltip retains the tool's diagnostics.
+        guard let details, !details.isEmpty else { return LocalFileOperations.Failure(summary) }
+        return LocalFileOperations.Failure(summary + "\n" + details)
     }
 }

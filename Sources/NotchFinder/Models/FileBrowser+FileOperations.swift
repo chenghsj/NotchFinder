@@ -281,8 +281,12 @@ extension FileBrowser {
         guard !archives.isEmpty else { return }
         let origin = destination
         let trashLocation = self.trashLocation
-        let targets = archives.map { (url: $0.url, name: $0.name) }
-        runFileOperation { [weak self, fileHistory] in
+        let queued = isUpdatingFiles
+        let targets = archives.map { entry in
+            let identity = queued ? try? FileReversal.Identity(at: entry.url.resolvingSymlinksInPath()) : nil
+            return (url: entry.url, name: entry.name, identity: identity)
+        }
+        fileHistory.enqueue(from: self) { [weak self, fileHistory] in
             let batch = await Task.detached(priority: .userInitiated) {
                 var extractedURLs: [URL] = []
                 var reversals: [FileReversal] = []
@@ -291,12 +295,18 @@ extension FileBrowser {
 
                 for target in targets {
                     do {
+                        if queued {
+                            guard let identity = target.identity,
+                                  try FileReversal.Identity(at: target.url.resolvingSymlinksInPath()) == identity else {
+                                throw FileReversal.MissingItem(target.url)
+                            }
+                        }
                         switch try LocalFileOperations.extractArchive(target.url, trashLocation: trashLocation) {
                         case .extracted(let published, let reversal):
                             extractedURLs.append(published)
                             reversals.append(reversal)
                         case .requiresExternalApplication:
-                            externalArchives.append(target)
+                            externalArchives.append((target.url, target.name))
                         }
                     } catch let error as LocalFileOperations.Failure {
                         reversals.append(contentsOf: error.reversals)

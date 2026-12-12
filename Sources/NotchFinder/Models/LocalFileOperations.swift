@@ -328,7 +328,7 @@ enum LocalFileOperations {
         for request in requests {
             let isTrashRoot = request.directory.standardizedFileURL.path == trashDirectory?.standardizedFileURL.path
             do {
-                try remove(request, allowAuthorization: isTrashRoot, authorize: authorize, progress: progress)
+                try remove(request, isTrashRoot: isTrashRoot, authorize: authorize, progress: progress)
             } catch {
                 errors.append(error.localizedDescription)
                 if let request = (error as? Failure)?.trashRecovery { recovery = request }
@@ -366,10 +366,10 @@ enum LocalFileOperations {
                            progress: (TrashEmptyingProgress) -> Void = { _ in }) throws {
         if let request, request.directory.standardizedFileURL != directory.standardizedFileURL { throw POSIXError(.ESTALE) }
         let snapshot = try request ?? deletionRequest(at: directory)
-        try remove(snapshot, allowAuthorization: true, authorize: authorize, progress: progress)
+        try remove(snapshot, isTrashRoot: true, authorize: authorize, progress: progress)
     }
 
-    private static func remove(_ removal: TrashRemovalRequest, allowAuthorization: Bool,
+    private static func remove(_ removal: TrashRemovalRequest, isTrashRoot: Bool,
                                authorize: (TrashRemovalRequest) throws -> Void,
                                progress: (TrashEmptyingProgress) -> Void) throws {
         let directory = removal.directory
@@ -379,10 +379,15 @@ enum LocalFileOperations {
         var root = stat()
         guard fstat(descriptor, &root) == 0 else { throw posixError() }
         guard root.st_dev == removal.device, root.st_ino == removal.inode else { throw POSIXError(.ESTALE) }
+        let trash = isTrashRoot ? FileTrash.originStore(forTrashRoot: directory) : nil
+        let origins = trash?.originIndex()
+        defer {
+            if let origins { trash?.forgetRemovedOrigins(removal.items, in: descriptor, matching: origins) }
+        }
         var failures: [String] = []
         var deniedNames: Set<String> = []
         for failure in try removal.remove(from: descriptor, progress: progress) {
-            if allowAuthorization && (failure.code == EACCES || failure.code == EPERM) { deniedNames.insert(failure.name) }
+            if isTrashRoot && (failure.code == EACCES || failure.code == EPERM) { deniedNames.insert(failure.name) }
             else { failures.append("\(failure.name)（\(failure.message)）") }
         }
         let denied = removal.items.filter { deniedNames.contains($0.name) }

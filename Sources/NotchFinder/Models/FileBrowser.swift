@@ -135,8 +135,10 @@ final class FileBrowser {
     var filter = "" {
         didSet {
             guard filter != oldValue else { return }
+            let wasFiltering = isFiltering
             updateFilter()
             pruneExpandedFolders()
+            if wasFiltering && !isLoading { applyPendingExtractedSelection(fromRoot: false) }
         }
     }
     var editText = ""
@@ -249,6 +251,7 @@ final class FileBrowser {
         isFiltering = false
         listingRevision &+= 1
         pruneExpandedFolders()
+        if !isLoading { applyPendingExtractedSelection(fromRoot: false) }
     }
 
     private var listingCacheKey: ListingCacheKey {
@@ -803,16 +806,20 @@ final class FileBrowser {
     }
 
     private func applyPendingExtractedSelection(fromRoot: Bool) {
-        guard !pendingExtractedSelectionPaths.isEmpty else { return }
+        guard !isFiltering, !pendingExtractedSelectionPaths.isEmpty else { return }
+        // Resolve parent symlinks only for possible matches, not every file in a large folder.
+        let names = Set(pendingExtractedSelectionPaths.map { ($0 as NSString).lastPathComponent })
         var matched: Set<URL> = []
-        for entry in entries where pendingExtractedSelectionPaths.remove(Self.canonicalSelectionPath(entry.url)) != nil {
-            matched.insert(entry.id)
-        }
-        for children in expandedFolders.values {
-            for entry in children where pendingExtractedSelectionPaths.remove(Self.canonicalSelectionPath(entry.url)) != nil {
-                matched.insert(entry.id)
+        func collect(_ files: [FileEntry]) {
+            for entry in files where names.contains(entry.url.lastPathComponent) {
+                if pendingExtractedSelectionPaths.remove(Self.canonicalSelectionPath(entry.url)) != nil {
+                    matched.insert(entry.id)
+                    if pendingExtractedSelectionPaths.isEmpty { break }
+                }
             }
         }
+        collect(entries)
+        for children in expandedFolders.values where !pendingExtractedSelectionPaths.isEmpty { collect(children) }
         if !matched.isEmpty {
             activeExtractedSelection.formUnion(matched)
             if displayMode == .columns,
