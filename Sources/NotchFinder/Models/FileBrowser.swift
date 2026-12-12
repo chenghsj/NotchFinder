@@ -76,7 +76,7 @@ final class FileBrowser {
         let displayMode: FileDisplayMode
         let fileSort: FileSort
         let foldersFirst: Bool
-        let groupsByAddedDate: Bool
+        let groupingDay: Date?
         let isLoading: Bool
         let loadingFolders: Set<URL>
         let locale: Locale
@@ -263,8 +263,10 @@ final class FileBrowser {
             displayMode: currentMode,
             fileSort: settings.fileSort,
             foldersFirst: settings.foldersFirst,
-            groupsByAddedDate: groupsFilesByAddedDate,
-            isLoading: isLoading,
+            groupingDay: groupsFilesByAddedDate ? Calendar.current.startOfDay(for: .now) : nil,
+            // Only columns store loading state in the listing. Other modes can
+            // keep their sorted rows throughout an unchanged reload.
+            isLoading: currentMode == .columns && isLoading,
             loadingFolders: currentMode == .columns ? contentRefresh.loadingFolders : [],
             locale: L10n.locale
         )
@@ -800,7 +802,8 @@ final class FileBrowser {
             switch result {
             case .success(let children):
                 contentsReadGeneration &+= 1
-                expandedFolders[folder] = resolveTagColors(children)
+                let resolved = resolveTagColors(children)
+                if expandedFolders[folder] != resolved { expandedFolders[folder] = resolved }
             case .failure(let error):
                 expandedFolders[folder] = nil
                 inlineExpansions.remove(folder)
@@ -850,7 +853,8 @@ final class FileBrowser {
         guard !isFiltering else { return }
         if !inlineExpansions.isEmpty {
             let listEntries = outline.rows(from: entries)
-            inlineExpansions.formIntersection(listEntries.lazy.filter(\.canExpand).map(\.url))
+            let surviving = inlineExpansions.intersection(listEntries.lazy.filter(\.canExpand).map(\.url))
+            if surviving != inlineExpansions { inlineExpansions = surviving }
         }
 
         let hadColumnPath = !columnPath.isEmpty || activeColumn != nil

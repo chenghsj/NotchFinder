@@ -16,8 +16,11 @@ final class BrowserContentRefresh {
 
     @MainActor
     struct Source {
+        typealias Watch = @MainActor (Set<URL>, @escaping @MainActor () -> Void,
+                                      @escaping @MainActor ([String], Bool) -> Void) -> FolderChangeMonitor?
         var read: @MainActor (FileBrowser.Destination, Bool) async throws -> [FileEntry]
         var searchUpdates: @MainActor (SpotlightFileSearch.Scope, Bool) -> AsyncThrowingStream<[FileEntry], Error>
+        var watch: Watch = FolderChangeMonitor.init(directories:onFailure:receive:)
 
         static let live = Self(read: FileBrowser.readContents(at:includeHidden:),
                                searchUpdates: SpotlightFileSearch.updates(in:includeHidden:))
@@ -218,12 +221,18 @@ final class BrowserContentRefresh {
             return
         }
         let id = UUID()
-        folderMonitor = FolderChangeMonitor(directories: roots) { [weak self] paths, rescan in
+        folderMonitor = source.watch(roots, { [weak self] in
+            guard let self, watchID == id else { return }
+            // Keep the vnode watches and allow the next refresh to retry FSEvents.
+            watchID = nil
+            folderMonitor = nil
+            watchedFolders = []
+        }) { [weak self] paths, rescan in
             guard let self, watchID == id else { return }
             receiveFolderChanges(paths, rescan: rescan)
         }
-        watchedFolders = folderMonitor == nil ? [] : roots
-        watchID = folderMonitor == nil ? nil : id
+        watchedFolders = roots
+        watchID = id
         // Events still queued on the retired stream may not reach its callback.
         pendingFolders.formUnion(retained)
         scheduleRefresh()

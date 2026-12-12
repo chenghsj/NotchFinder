@@ -1588,6 +1588,47 @@ extension AppKitTests.ArchitectureRegressionTests {
         #expect(browser.expandedFolders[entry.id]?.isEmpty == true)
     }
 
+    // For exact read counts, drive the stream explicitly. The independent
+    // directory vnode monitors still observe real file creation and removal.
+    private var manualStream: BrowserContentRefresh.Source.Watch { { _, _, _ in nil } }
+
+    @Test func lateStreamStartupCatchesUpOnlyTheCurrentDirectory() async throws {
+        let fixture = try TestWorkspace()
+        defer { fixture.cleanUp() }
+        let first = try fixture.createFolder("First")
+        let second = try fixture.createFolder("Second")
+        let file = second.appending(path: "existing.txt")
+        try Data().write(to: file)
+        var callbacks: [@MainActor ([String], Bool) -> Void] = []
+        var reads: [URL] = []
+        let source = BrowserContentRefresh.Source(read: { target, hidden in
+            if case .folder(let folder) = target { reads.append(folder) }
+            return try await FileBrowser.readContents(at: target, includeHidden: hidden)
+        }, searchUpdates: BrowserContentRefresh.Source.live.searchUpdates, watch: { _, _, receive in
+            callbacks.append(receive)
+            return nil
+        })
+        let browser = FileBrowser(initialDirectory: first, settings: NotchSettings(defaults: fixture.defaults),
+                                  contentSource: source)
+        browser.setContentActive(true, revalidation: .immediately)
+        defer { browser.setContentActive(false, revalidation: .immediately) }
+        try await waitUntil { !browser.isLoading && reads == [first] }
+        browser.navigate(to: second)
+        try await waitUntil { browser.entries.first?.fileSize == 0 }
+        try #require(callbacks.count == 2)
+        try Data([1, 2, 3]).write(to: file)
+        callbacks[0]([], true)
+        try await Task.sleep(for: .milliseconds(250))
+        #expect(reads == [first, second])
+        callbacks[1]([], true)
+        try await waitUntil { browser.entries.first?.fileSize == 3 }
+        #expect(reads == [first, second, second])
+        browser.setContentActive(false, revalidation: .immediately)
+        callbacks[1]([], true)
+        try await Task.sleep(for: .milliseconds(250))
+        #expect(reads == [first, second, second])
+    }
+
     @Test func folderEventsRefreshOnlyAffectedExpansionsAndFullRescansRefreshAll() async throws {
         let fixture = try TestWorkspace()
         defer { fixture.cleanUp() }
@@ -1602,7 +1643,7 @@ extension AppKitTests.ArchitectureRegressionTests {
             source: .init(read: { destination, _ in
                 if case .folder(let url) = destination { reads[url, default: 0] += 1 }
                 return []
-            }, searchUpdates: SpotlightFileSearch.updates(in:includeHidden:)),
+            }, searchUpdates: SpotlightFileSearch.updates(in:includeHidden:), watch: manualStream),
             fileOperationInProgress: { false }, deliver: { _ in }
         )
         refresh.setActive(true, includeHidden: false, revalidation: .immediately)
@@ -1612,7 +1653,7 @@ extension AppKitTests.ArchitectureRegressionTests {
         let fullRead = Dictionary(uniqueKeysWithValues: all.map { ($0, 1) })
         try await waitUntil { reads == fullRead }
 
-        // IgnoreSelf is enabled on the real FSEvents stream, so create the root file from another process.
+        // A real external change to the root must leave unrelated expansions alone.
         reads = [:]
         let touch = Process()
         touch.executableURL = URL(filePath: "/usr/bin/touch")
@@ -1658,7 +1699,7 @@ extension AppKitTests.ArchitectureRegressionTests {
                 feed = continuation
                 subscriptions += 1
                 return stream
-            }), fileOperationInProgress: { false }, deliver: { if case .root = $0 { snapshots += 1 } })
+            }, watch: manualStream), fileOperationInProgress: { false }, deliver: { if case .root = $0 { snapshots += 1 } })
         refresh.setActive(true, includeHidden: false, revalidation: .immediately)
         defer {
             refresh.setActive(false, includeHidden: false, revalidation: .immediately)
@@ -2045,6 +2086,131 @@ extension AppKitTests.ArchitectureRegressionTests {
         browser.filter = ""
         await Task.yield()
         #expect(!browser.isFiltering && browser.displayedEntries.count == 1999)
+    }
+
+    @Test func unchangedReloadKeepsSortedRowsAndColumnLoadingState() async throws {
+        let fixture = try TestWorkspace()
+        defer { fixture.cleanUp() }
+        let folder = try fixture.createFolder("Child")
+        for parent in [folder, fixture.directory] {
+            for name in ["A", "B"] { try Data().write(to: parent.appending(path: name)) }
+        }
+        let settings = NotchSettings(defaults: fixture.defaults)
+        let browser = FileBrowser(initialDirectory: fixture.directory, settings: settings)
+        browser.reload()
+        try await waitUntil { !browser.isLoading }
+        let child = try #require(browser.entries.first)
+        browser.toggleExpansion(of: child, animateLayout: false)
+        try await waitUntil { browser.expandedFolders[child.url]?.count == 2 }
+        browser.setTableSortOrder([KeyPathComparator(\FileEntry.countedSortKey)])
+        let original = browser.listing.entries
+        let reads = sortKeyReads.withLock { $0 }
+        browser.reload()
+        #expect(browser.isLoading)
+        #expect(browser.listing.entries == original)
+        try await waitUntil { !browser.isLoading && !browser.isLoadingContents(of: child.url) }
+        #expect(browser.listing.entries == original)
+        #expect(sortKeyReads.withLock { $0 } == reads)
+
+        try Data().write(to: folder.appending(path: "C"))
+        browser.reload()
+        try await waitUntil { browser.listing.entries.count == original.count + 1 }
+        #expect(sortKeyReads.withLock { $0 } > reads)
+        browser.setDisplayMode(.columns)
+        browser.reload()
+        #expect(browser.listing.columns.first?.isLoading == true)
+        try await waitUntil { browser.listing.columns.first?.isLoading == false }
+    }
+
+    private func sortedListFixture(_ directory: URL, settings: NotchSettings, count: Int) async throws -> FileBrowser {
+        let kinds = ["Text 12", "Text 2", "Photo", "TEXT 2", "圖片", "Text 2"]
+        let files = (0..<count).map { i in
+            let date = Date(timeIntervalSince1970: Double(i % 7))
+            return FileEntry(url: directory.appending(path: "file-\(i)"), name: "file-\(i)",
+                             isFolder: false, isSymbolicLink: false, fileKind: .systemDescription(kinds[i % kinds.count]),
+                             fileSize: Int64(i), modified: date, added: date, lastUsed: date)
+        }
+        let source = BrowserContentRefresh.Source(read: { _, _ in files }, searchUpdates: BrowserContentRefresh.Source.live.searchUpdates)
+        let browser = FileBrowser(initialDirectory: directory, settings: settings, contentSource: source)
+        browser.reload()
+        try await waitUntil { !browser.isLoading }
+        return browser
+    }
+
+    @Test func dateAndKindOrdersMatchFoundationWithTies() async throws {
+        let fixture = try TestWorkspace()
+        defer { fixture.cleanUp() }
+        let settings = NotchSettings(defaults: fixture.defaults)
+        let browser = try await sortedListFixture(fixture.directory, settings: settings, count: 120)
+        let files = browser.entries
+        let kind = KeyPathComparator(\FileEntry.kind, comparator: .localizedStandard)
+        browser.selectSort(.kind)
+        #expect(browser.listing.entries == files.sorted(using: kind))
+        for order in [SortOrder.forward, .reverse] {
+            let comparators: [KeyPathComparator<FileEntry>] = [
+                KeyPathComparator(\.kind, order: order), KeyPathComparator(\.kind, comparator: .localizedStandard, order: order),
+                KeyPathComparator(\.modified, order: order), KeyPathComparator(\.added, order: order),
+                KeyPathComparator(\.lastUsed, order: order)
+            ]
+            for comparator in comparators {
+                browser.setTableSortOrder([comparator])
+                #expect(browser.listing.entries == files.sorted(using: comparator))
+            }
+        }
+        let multi = [kind, KeyPathComparator(\FileEntry.modified, order: .reverse)]
+        browser.setTableSortOrder(multi)
+        #expect(browser.listing.entries == files.sorted(using: multi))
+    }
+
+    @Test(arguments: [false, true])
+    func largeListSortPreservesNativeTableState(grouped: Bool) async throws {
+        let fixture = try TestWorkspace()
+        defer { fixture.cleanUp() }
+        let settings = NotchSettings(defaults: fixture.defaults)
+        // The synthetic source supplies a single month of files for the grouped list.
+        let directory = grouped ? URL.downloadsDirectory : fixture.directory
+        let browser = try await sortedListFixture(directory, settings: settings, count: 5_000)
+        let files = browser.entries
+        let headers = grouped ? 1 : 0
+        #expect((browser.listing.groups?.count ?? 0) == headers)
+        let selection: Set<URL> = [files[420].id, files[422].id]
+        func list() -> some View {
+            FileList(browser: browser, settings: settings, listing: browser.listing,
+                     releaseSearchFocus: {}, onFileDragEnded: {},
+                     columnCustomization: settings.fileListColumnStorage(for: browser.destination))
+                .defaultAppStorage(fixture.defaults)
+        }
+        _ = NSApplication.shared
+        let window = NSWindow(contentRect: NSRect(x: 0, y: 0, width: 830, height: 430),
+                              styleMask: .borderless, backing: .buffered, defer: false)
+        let host = NSHostingView(rootView: list())
+        window.contentView = host
+        func currentTable() -> NSTableView? {
+            host.layoutSubtreeIfNeeded()
+            return window.table(at: NSPoint(x: 415, y: 215))
+        }
+        try await waitUntil { currentTable()?.numberOfRows == files.count + headers }
+        let table = try #require(currentTable())
+        settings.beginCustomizingFileListColumns(for: browser.destination)
+        table.tableColumns[0].width -= 64
+        table.sizeLastColumnToFit()
+        let width = table.tableColumns[0].width
+        table.scrollRowToVisible(422 + headers)
+        try #require(window.makeFirstResponder(table))
+        table.selectRowIndexes(IndexSet([420 + headers, 422 + headers]), byExtendingSelection: false)
+        try await waitUntil { browser.selection == selection && table.visibleRect.minY > 0 && window.firstResponder === table }
+        await Task.yield()
+        let y = table.visibleRect.minY
+        browser.selectSort(.size)
+        host.rootView = list()
+        try await waitUntil { currentTable().map { $0 !== table && $0.numberOfRows == files.count + headers } == true }
+        let sorted = try #require(currentTable())
+        try await waitUntil { window.firstResponder === sorted }
+        #expect(browser.selection == selection)
+        #expect(sorted.selectedRowIndexes == IndexSet([files.count - 421 + headers, files.count - 423 + headers]))
+        #expect(abs(sorted.tableColumns[0].width - width) <= 1)
+        #expect(abs(sorted.visibleRect.minY - y) <= 1)
+        #expect(window.firstResponder === sorted)
     }
 
     @Test func wideListRestoresNarrowedColumnsAfterFolderNavigation() async throws {

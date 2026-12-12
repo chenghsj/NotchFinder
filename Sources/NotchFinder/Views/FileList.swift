@@ -15,6 +15,7 @@ struct FileList: View {
     @Environment(\.colorScheme) private var colorScheme
     @Environment(\.panelStyle) private var panelStyle
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
+    @State private var tableState = FileTableState()
 
     private var expansionDuration: TimeInterval? {
         guard !reduceMotion, settings.animation != .off else { return nil }
@@ -99,6 +100,10 @@ struct FileList: View {
         let stripe = stripeColor
         let filtersLargeFolder = browser.entries.count >= 10_000 &&
             !browser.filter.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
+        let sort = FileTableState.Sort(preferred: settings.fileSort, foldersFirst: settings.foldersFirst,
+                                       columns: browser.tableSortOrder)
+        let tableID = tableState.id(for: sort, count: listing.entries.count)
+        let position = tableState.position(beforeReplacingWith: tableID)
         let date: (title: String, key: KeyPath<FileEntry, Date>, showsTime: Bool) = if browser.showsRecentItems {
             (L10n.text("上次使用日期"), \.lastUsed, true)
         } else if grouped {
@@ -169,10 +174,11 @@ struct FileList: View {
         .alternatingRowBackgrounds(stripe == nil ? .enabled : .disabled)
         .scrollContentBackground(.hidden)
         .animation(collapseDuration.map { .easeInOut(duration: $0) }, value: browser.inlineCollapseChange)
-        // Recreate the outline when a large filter starts or clears to avoid diffing thousands of rows.
+        // Reordering thousands of native rows individually can stall the main thread.
+        .id(tableID)
+        .overlay(NativeFileListLayout(fillsTableWidth: !grouped, state: tableState, tableID: tableID,
+                                      sort: sort, position: position, browser: browser))
         .id(filtersLargeFolder)
-        // Reserve the same scrollbar space even while the destination has no rows.
-        .overlay(NativeFileListLayout(fillsTableWidth: !grouped))
         .overlay(FileDropRegion(scope: .table, browser: browser))
     }
 
@@ -248,22 +254,94 @@ struct FileList: View {
     }
 }
 
+@MainActor
+private final class FileTableState {
+    struct Sort: Equatable {
+        let preferred: FileSort
+        let foldersFirst: Bool
+        let columns: [KeyPathComparator<FileEntry>]
+    }
+
+    struct Position {
+        let origin: NSPoint
+        let focused: Bool
+    }
+
+    weak var table: NSTableView?
+    var sort: Sort?
+    var tableID = 0
+
+    // Growing, expanding or filtering across the threshold must not reset the table.
+    func id(for next: Sort, count: Int) -> Int {
+        guard count >= 4_096, let sort, next != sort else { return tableID }
+        return tableID &+ 1
+    }
+
+    func position(beforeReplacingWith next: Int) -> Position? {
+        guard next != tableID, let table, let clip = table.enclosingScrollView?.contentView else { return nil }
+        return Position(origin: clip.bounds.origin, focused: table.window?.firstResponder === table)
+    }
+}
+
 private struct NativeFileListLayout: NSViewRepresentable {
     let fillsTableWidth: Bool
+    let state: FileTableState
+    let tableID: Int
+    let sort: FileTableState.Sort
+    let position: FileTableState.Position?
+    let browser: FileBrowser
 
     func makeNSView(context: Context) -> Anchor {
-        let view = Anchor(frame: .zero)
-        view.fillsTableWidth = fillsTableWidth
-        return view
+        Anchor(frame: .zero)
     }
 
     func updateNSView(_ view: Anchor, context: Context) {
-        view.fillsTableWidth = fillsTableWidth
+        view.layoutInfo = self
         view.updateListLayout()
     }
 
+    private func attach(_ table: NSTableView, in scroll: NSScrollView, window: NSWindow) {
+        state.sort = sort
+        state.tableID = tableID
+        guard state.table !== table else { return }
+        state.table = table
+        guard let position else { return }
+
+        // SwiftUI may not apply an offscreen selection to a newly created outline.
+        let selected = browser.selection
+        if !selected.isEmpty {
+            let listing = browser.listing
+            var rows = IndexSet()
+            var row = 0
+            func collect(_ entries: [FileEntry]) {
+                for entry in entries {
+                    if selected.contains(entry.id) { rows.insert(row) }
+                    row += 1
+                }
+            }
+            if let groups = listing.groups {
+                for group in groups {
+                    row += 1 // Section header.
+                    collect(group.entries)
+                }
+            } else {
+                collect(listing.entries)
+            }
+            if row == table.numberOfRows, rows.count == selected.count, table.selectedRowIndexes != rows {
+                table.selectRowIndexes(rows, byExtendingSelection: false)
+            }
+        }
+        let clip = scroll.contentView
+        let bounds = NSRect(origin: position.origin, size: clip.bounds.size)
+        clip.scroll(to: clip.constrainBoundsRect(bounds).origin)
+        scroll.reflectScrolledClipView(clip)
+        if position.focused, window.firstResponder === window || window.firstResponder == nil {
+            window.makeFirstResponder(table)
+        }
+    }
+
     final class Anchor: NSView {
-        var fillsTableWidth = false
+        var layoutInfo: NativeFileListLayout?
         private var updatePending = false
 
         override func hitTest(_ point: NSPoint) -> NSView? { nil }
@@ -288,6 +366,8 @@ private struct NativeFileListLayout: NSViewRepresentable {
                 let center = convert(NSPoint(x: bounds.midX, y: bounds.midY), to: nil)
                 guard let table = window.table(at: center),
                       let scroll = table.enclosingScrollView else { return }
+                guard let layoutInfo else { return }
+                layoutInfo.attach(table, in: scroll, window: window)
                 if needsScrollerUpdate(scroll, table: table) {
                     // Keep the native vertical gutter in place when rows begin overflowing.
                     scroll.autohidesScrollers = false
@@ -297,7 +377,7 @@ private struct NativeFileListLayout: NSViewRepresentable {
                     }
                     scroll.tile()
                 }
-                guard fillsTableWidth, table.numberOfColumns > 0, table.visibleRect.width > 0 else { return }
+                guard layoutInfo.fillsTableWidth, table.numberOfColumns > 0, table.visibleRect.width > 0 else { return }
                 let right = table.rect(ofColumn: table.numberOfColumns - 1).maxX
                 if right < table.visibleRect.maxX - 1 {
                     table.sizeLastColumnToFit()

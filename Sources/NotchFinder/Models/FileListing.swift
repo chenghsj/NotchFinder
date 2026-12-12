@@ -93,37 +93,27 @@ struct FileListing {
         let sortOrder = browser.tableSortOrder
         let preferred = settings.fileSort
         let foldersFirst = settings.foldersFirst
-        let sizeOrder: SortOrder?
-        if sortOrder.isEmpty {
-            sizeOrder = preferred == .size ? .reverse : nil
-        } else if sortOrder.count == 1, let primary = sortOrder.first,
-                  primary == KeyPathComparator(\FileEntry.fileSize, order: primary.order) {
-            sizeOrder = primary.order
-        } else {
-            sizeOrder = nil
-        }
 
         func ordered(_ entries: [FileEntry]) -> [FileEntry] {
             // Membership checks on clicks use the same rows without sorting or date grouping.
-            guard inDisplayOrder else { return entries }
+            guard inDisplayOrder, entries.count > 1 else { return entries }
             // Folder reads already supply localized names; Recents starts in last-opened order.
             if sortOrder.isEmpty, preferred == .name, foldersFirst || browser.showsRecentItems { return entries }
             let result: [FileEntry]
-            switch sizeOrder {
-            case .forward:
-                result = entries.sorted { $0.fileSize < $1.fileSize }
-            case .reverse:
-                result = entries.sorted { $0.fileSize > $1.fileSize }
-            case nil:
+            if sortOrder.count > 1 {
+                result = entries.sorted(using: sortOrder)
+            } else if let primary = sortOrder.first {
+                result = Self.sorted(entries, by: primary)
+            } else {
                 let comparator: KeyPathComparator<FileEntry> = switch preferred {
                 case .name: KeyPathComparator(\.name, comparator: .localizedStandard)
                 case .kind: KeyPathComparator(\.kind, comparator: .localizedStandard)
                 case .size: KeyPathComparator(\.fileSize, order: .reverse)
                 case .modified: KeyPathComparator(\.modified, order: .reverse)
                 }
-                result = entries.sorted(using: sortOrder.isEmpty ? [comparator] : sortOrder)
+                result = Self.sorted(entries, by: comparator)
             }
-            guard foldersFirst else { return result }
+            guard foldersFirst, result.contains(where: \.isFolder) else { return result }
             var partitioned: [FileEntry] = []
             partitioned.reserveCapacity(result.count)
             for entry in result where entry.isFolder { partitioned.append(entry) }
@@ -174,6 +164,30 @@ struct FileListing {
             self.depths = depths
             descendantCounts = counts
         }
+    }
+
+    private static func sorted(_ entries: [FileEntry], by comparator: KeyPathComparator<FileEntry>) -> [FileEntry] {
+        let order = comparator.order
+        if comparator == KeyPathComparator(\FileEntry.fileSize, order: order) {
+            return entries.sorted { order == .forward ? $0.fileSize < $1.fileSize : $0.fileSize > $1.fileSize }
+        }
+        if comparator.keyPath == \FileEntry.kind {
+            // Compare each distinct type instead of repeatedly localizing the same
+            // descriptions. Preserve the original interleaving for comparator ties.
+            let groups = Dictionary(grouping: entries, by: \.kind).values.sorted {
+                comparator.compare($0[0], $1[0]) == .orderedAscending
+            }
+            if !zip(groups, groups.dropFirst()).contains(where: { comparator.compare($0[0], $1[0]) == .orderedSame }) {
+                return groups.flatMap { $0 }
+            }
+        }
+        for date in [\FileEntry.modified, \.added, \.lastUsed] where comparator == KeyPathComparator(date, order: order) {
+            // Sort small keys rather than moving whole entries on every comparison.
+            let dates = entries.map { $0[keyPath: date] }
+            return dates.indices.sorted { order == .forward ? dates[$0] < dates[$1] : dates[$0] > dates[$1] }
+                .map { entries[$0] }
+        }
+        return entries.sorted(using: comparator)
     }
 
     func depth(of item: URL) -> Int { depths[item, default: 0] }
