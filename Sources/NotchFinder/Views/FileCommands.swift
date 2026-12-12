@@ -131,7 +131,7 @@ struct FileNameEditor: View {
     @Bindable var browser: FileBrowser
     let request: BrowserEdit
     let textSize: CGFloat
-    @FocusState private var focused: Bool
+    let fontStyle: PanelFontStyle
 
     var body: some View {
         HStack(spacing: 9) {
@@ -140,10 +140,10 @@ struct FileNameEditor: View {
             if request.showsTagColorPicker {
                 TagColorPalettePicker(selection: $browser.editTagColor, dotSize: max(11, textSize - 1))
             }
-            TextField(request.placeholder, text: $browser.editText)
-                .textFieldStyle(.roundedBorder)
-                .focused($focused)
-                .onSubmit(browser.commitEditing)
+            PanelTextField(text: $browser.editText,
+                           purpose: .edit(selection: browser.initialEditSelection, submit: browser.commitEditing),
+                           placeholder: request.placeholder, textSize: textSize, fontStyle: fontStyle)
+                .frame(maxWidth: .infinity)
             Button(L10n.text("取消"), role: .cancel, action: browser.cancelEditing)
             Button(L10n.text("確定"), action: browser.commitEditing)
                 .buttonStyle(.borderedProminent)
@@ -153,6 +153,5 @@ struct FileNameEditor: View {
         .padding(.horizontal, 13)
         .padding(.vertical, 9)
         .background(.primary.opacity(0.045))
-        .onAppear { focused = true }
     }
 }

@@ -86,6 +86,9 @@ final class NotchPanel: NSPanel, FilePreviewWindows, @preconcurrency QLPreviewPa
         (firstResponder as? NSTextView)?.isFieldEditor == true
     }
 
+    weak var searchField: NSTextField?
+    var searchEditor: NSTextView? { searchField?.currentEditor() as? NSTextView }
+
     func isTopWindow(at point: NSPoint) -> Bool {
         isWindowTopmost(self, point)
     }
@@ -408,7 +411,7 @@ final class NotchPanel: NSPanel, FilePreviewWindows, @preconcurrency QLPreviewPa
             historySwipe.dispatch(event) { super.sendEvent(event) }
             return
         }
-        if event.type == .keyDown, keyAction?(event, isEditingText) == true { return }
+        if event.type == .keyDown, handleKeyDown(event) { return }
         if event.type == .leftMouseDown || event.type == .rightMouseDown || event.type == .otherMouseDown {
             onMouseDown?()
         }
@@ -578,9 +581,23 @@ final class NotchPanel: NSPanel, FilePreviewWindows, @preconcurrency QLPreviewPa
         return table.selectableRowView(at: point) == nil
     }
 
-    override func performKeyEquivalent(with event: NSEvent) -> Bool {
+    private func handleKeyDown(_ event: NSEvent) -> Bool {
         if keyAction?(event, isEditingText) == true { return true }
-        return super.performKeyEquivalent(with: event)
+        // The menu bar app has no Edit menu to forward these to the field editor.
+        guard let editor = firstResponder as? NSTextView, editor.isFieldEditor, !editor.hasMarkedText(),
+              event.modifierFlags.intersection([.command, .control, .option, .shift]) == .command else { return false }
+        switch event.charactersIgnoringModifiers?.lowercased() {
+        case "a": editor.selectAll(nil)
+        case "c": editor.copy(nil)
+        case "v": editor.paste(nil)
+        case "x": editor.cut(nil)
+        default: return false
+        }
+        return true
+    }
+
+    override func performKeyEquivalent(with event: NSEvent) -> Bool {
+        handleKeyDown(event) || super.performKeyEquivalent(with: event)
     }
 
     override func cancelOperation(_ sender: Any?) {

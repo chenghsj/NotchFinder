@@ -24,8 +24,9 @@ struct ClipboardContentsView: View {
 
     let rows: [ClipboardHistory.Row]
     let history: ClipboardHistory
-    let searchRequest: PanelSearchRequest?
+    @Binding var searchRequest: PanelSearchRequest?
     let interfaceSize: FileDisplaySize
+    let fontStyle: PanelFontStyle
     @Binding var listWidth: Double?
     let clipboardPaste: ClipboardPaste
     @State private var selectedID: ClipboardHistory.Row.ID?
@@ -33,7 +34,7 @@ struct ClipboardContentsView: View {
     @State private var filter: Filter = .all
     @State private var matches: ClipboardSearch.Matches?
     @State private var showsSearch = true
-    @FocusState private var searchFocused: Bool
+    @State private var searchFocused = false
 
     private var thumbnailSide: CGFloat { interfaceSize.row.icon + 4 }
 
@@ -85,9 +86,12 @@ struct ClipboardContentsView: View {
         }
         .frame(maxWidth: .infinity, maxHeight: .infinity)
         .font(.system(size: interfaceSize.panelText))
-        .onChange(of: searchRequest) { _, request in
+        .onChange(of: searchRequest, initial: true) { _, request in
             guard let request else { return }
-            if request.action == .toggle && showsSearch {
+            searchRequest = nil
+            if request.action == .cancel && !query.isEmpty {
+                query = ""
+            } else if request.action != .focus && showsSearch {
                 searchFocused = false
                 query = ""
                 showsSearch = false
@@ -128,9 +132,10 @@ struct ClipboardContentsView: View {
     private var searchField: some View {
         HStack(spacing: 6) {
             Image(systemName: "magnifyingglass").foregroundStyle(.secondary)
-            TextField(L10n.text("搜尋剪貼簿"), text: $query)
-                .textFieldStyle(.plain)
-                .focused($searchFocused)
+            PanelTextField(text: $query, purpose: .search(focused: $searchFocused),
+                           placeholder: L10n.text("搜尋剪貼簿"), textSize: interfaceSize.panelText,
+                           fontStyle: fontStyle)
+                .frame(maxWidth: .infinity)
             if !query.isEmpty {
                 Button(L10n.text("清除搜尋"), systemImage: "xmark.circle.fill") { query = "" }
                     .labelStyle(.iconOnly)

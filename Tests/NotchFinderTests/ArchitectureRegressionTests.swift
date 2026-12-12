@@ -917,6 +917,118 @@ extension AppKitTests.ArchitectureRegressionTests {
         #expect(!panel.isVisible)
     }
 
+    @Test func panelEditingFocusAndSelection() async throws {
+        try await withEditingPanel { controller, panel in
+            let browser = controller.browser
+            try await waitUntil { browser.entries.count == 4 }
+            for (name, stem) in [("報告📄.v2.txt", "報告📄.v2"), ("Folder.1", "Folder.1"),
+                                 (".env", ".env"), ("LICENSE", "LICENSE")] {
+                let item = try #require(browser.entries.first { $0.url.lastPathComponent == name })
+                browser.selectItems([item.id])
+                try press(.rename, in: panel)
+                let editor = try await activeEditor(in: panel, text: name)
+                #expect(editor.selectedRange() == NSRange(location: 0, length: stem.utf16.count))
+                if name.hasSuffix(".txt") {
+                    editor.insertText("Draft", replacementRange: editor.selectedRange())
+                    try await waitUntil { browser.editText == "Draft.txt" }
+                    #expect(editor.selectedRange() == NSRange(location: 5, length: 0))
+                    try press(.selectAll, in: panel)
+                    #expect(editor.selectedRange() == NSRange(location: 0, length: 9))
+                    #expect(browser.selection == [item.id])
+                }
+                try press(.close, in: panel)
+                try await waitUntil { !panel.isEditingText }
+            }
+            try press(.newFolder, in: panel)
+            let folder = try await activeEditor(in: panel, text: L10n.text("未命名資料夾"))
+            #expect(folder.selectedRange().length == folder.string.utf16.count)
+            try press(.close, in: panel)
+            try await waitUntil { !panel.isEditingText }
+            try press(.newTag, in: panel)
+            _ = try await activeEditor(in: panel, text: "")
+            browser.beginEditing(.renameTag("標籤.1"))
+            let tag = try await activeEditor(in: panel, text: "標籤.1")
+            #expect(tag.selectedRange().length == tag.string.utf16.count)
+        }
+    }
+
+    @Test(arguments: [false, true])
+    func panelSearchSelectionAndNavigation(clipboard: Bool) async throws {
+        try await withEditingPanel { controller, panel in
+            if clipboard { controller.tabs.showClipboard() }
+            try press(.filter, in: panel)
+            try await waitUntil { panel.searchEditor != nil }
+            let editor = try #require(panel.searchEditor)
+            editor.insertText("query", replacementRange: editor.selectedRange())
+            try press(.filter, in: panel)
+            #expect(editor.selectedRange() == NSRange(location: 0, length: 5))
+            try press(.close, in: panel)
+            try await waitUntil { panel.searchEditor?.string == "" }
+            try press(.close, in: panel)
+            try await waitUntil { !panel.isEditingText }
+            #expect(panel.isVisible && controller.tabs.showsClipboard == clipboard)
+            try press(.filter, in: panel)
+            try await waitUntil { panel.searchEditor != nil }
+            let next = try #require(panel.searchEditor)
+            next.insertText("report", replacementRange: next.selectedRange())
+            try press(.goToFolder, in: panel)
+            let path = try await activeEditor(in: panel, text: controller.browser.directory.path)
+            #expect(panel.searchEditor == nil)
+            #expect(!controller.tabs.showsClipboard)
+            #expect(path.selectedRange() == NSRange(location: 0, length: path.string.utf16.count))
+            try press(.close, in: panel)
+            #expect(controller.browser.editing == nil)
+            #expect(controller.browser.filter == (clipboard ? "" : "report"))
+        }
+    }
+
+    private func activeEditor(in panel: NotchPanel, text: String) async throws -> NSTextView {
+        try await waitUntil { panel.isEditingText && (panel.firstResponder as? NSTextView)?.string == text }
+        return try #require(panel.firstResponder as? NSTextView)
+    }
+
+    private func press(_ command: PanelCommand, in panel: NotchPanel) throws {
+        let key = command.defaultShortcut
+        let event = try #require(NSEvent.keyEvent(with: .keyDown, location: .zero, modifierFlags: key.modifiers,
+                                                 timestamp: 0, windowNumber: panel.windowNumber, context: nil,
+                                                 characters: key.characters, charactersIgnoringModifiers: key.characters,
+                                                 isARepeat: false, keyCode: key.keyCode))
+        try #require(panel.performKeyEquivalent(with: event))
+    }
+
+    private func withEditingPanel(_ test: @MainActor (NotchController, NotchPanel) async throws -> Void) async throws {
+        let fixture = try TestWorkspace()
+        defer { fixture.cleanUp() }
+        let directory = try fixture.createFolder("Editing")
+        try FileManager.default.createDirectory(at: directory.appending(path: "Folder.1"), withIntermediateDirectories: false)
+        for name in ["報告📄.v2.txt", ".env", "LICENSE"] { try Data().write(to: directory.appending(path: name)) }
+        let app = NSApplication.shared
+        let appearance = app.appearance
+        defer { app.appearance = appearance }
+        let settings = NotchSettings(defaults: fixture.defaults)
+        settings.startupFolder = .custom
+        settings.customFolder = directory.path
+        settings.showsHiddenItems = true
+        settings.hoverEnabled = false
+        settings.autoHide = false
+        settings.animation = .off
+        let board = NSPasteboard.withUniqueName()
+        defer { board.releaseGlobally() }
+        let history = ClipboardHistory(pasteboard: board, defaults: fixture.defaults,
+                                       storageURL: fixture.directory.appending(path: "history.plist"))
+        let controller = NotchController(settings: settings, shortcuts: PanelShortcuts(defaults: fixture.defaults),
+                                         clipboardHistory: history)
+        let windows = Set(app.windows.map(ObjectIdentifier.init))
+        controller.start()
+        defer { controller.prepareToShowPreferences(); controller.stop() }
+        controller.showPanel()
+        let panel = try #require(app.windows.compactMap { $0 as? NotchPanel }.first {
+            $0.isVisible && !windows.contains(ObjectIdentifier($0))
+        })
+        try await waitUntil { !controller.browser.isLoading }
+        try await test(controller, panel)
+    }
+
     @Test func nativeQuickLookUsesTheFileIconAndAcceptsPreviewKeysDuringClose() async throws {
         let fixture = try TestWorkspace()
         defer { fixture.cleanUp() }

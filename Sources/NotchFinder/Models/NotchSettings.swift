@@ -4,7 +4,7 @@ import Observation
 import SwiftUI
 
 struct PanelSearchRequest: Equatable {
-    enum Action { case focus, toggle }
+    enum Action { case focus, toggle, cancel }
 
     let action: Action
     private let id = UUID()

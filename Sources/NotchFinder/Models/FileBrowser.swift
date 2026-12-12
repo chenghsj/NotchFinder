@@ -117,6 +117,8 @@ final class FileBrowser {
     private(set) var fileIconsEnabled = false
     private(set) var showsHidden: Bool
     private(set) var editing: BrowserEdit?
+    private(set) var editGeneration = 0
+    private(set) var initialEditSelection: NSRange?
     private(set) var contentsReadGeneration: UInt64 = 0
     var inspectedItems: InfoRequest?
     var isUpdatingFiles: Bool { fileHistory.isRunning }
@@ -598,14 +600,19 @@ final class FileBrowser {
 
     func beginEditing(_ request: BrowserEdit) {
         guard !isUpdatingFiles, request != .createFolder || isBrowsingFolder else { return }
+        var selection: NSRange?
         switch request {
         case .createFolder:
             editText = L10n.text("未命名資料夾")
         case .rename(let item):
-            guard !entries(matching: [item]).isEmpty else { return }
+            guard let entry = entries(matching: [item]).first else { return }
             editText = item.lastPathComponent
+            if !entry.isFolder, !item.pathExtension.isEmpty {
+                let stem = (editText as NSString).deletingPathExtension
+                selection = NSRange(location: 0, length: stem.utf16.count)
+            }
         case .goToFolder:
-            editText = directory.path
+            if editing != .goToFolder { editText = directory.path }
         case .createTag:
             editText = ""
             editTagColor = .red
@@ -613,6 +620,8 @@ final class FileBrowser {
             editText = name
             editTagColor = sidebar.tag(named: name).color
         }
+        initialEditSelection = selection
+        editGeneration &+= 1
         editing = request
     }
 

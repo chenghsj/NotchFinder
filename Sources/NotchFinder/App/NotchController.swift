@@ -538,9 +538,23 @@ final class NotchController: NSObject {
            }) == true {
             return false
         }
-        if editingText && command != .close && command != .settings && command != .filter {
+        if editingText, (panel?.firstResponder as? NSTextView)?.hasMarkedText() == true {
+            return false
+        }
+        let searchEditor = editingText ? panel?.searchEditor : nil
+        if searchEditor != nil, command == .close, panel?.preview.isVisible != true {
+            if !event.isARepeat { settings.searchRequest = PanelSearchRequest(action: .cancel) }
+            return true
+        }
+        let goFromSearch = command == .goToFolder && searchEditor != nil
+            && (browser.editing == nil || browser.editing == .goToFolder)
+        if editingText && command != .close && command != .settings && command != .filter && !goFromSearch {
             let usesModifier = !event.modifierFlags.intersection([.command, .control]).isEmpty
             if !command.isTabCommand || !usesModifier { return false }
+        }
+        if goFromSearch, !event.isARepeat {
+            // End editing before removing the clipboard view and reusing the window's field editor.
+            panel?.makeFirstResponder(nil)
         }
         if tabs.showsClipboard {
             switch command {
@@ -570,10 +584,12 @@ final class NotchController: NSObject {
         case .back: tabs.goBack()
         case .forward: tabs.goForward()
         case .parent: tabs.goUp()
-        case .goToFolder: browser.beginEditing(.goToFolder)
+        case .goToFolder: startEditing(.goToFolder)
         case .filter:
             panel?.focusForInteraction()
-            settings.searchRequest = PanelSearchRequest(action: shortcuts.isSearchToggle(event) ? .toggle : .focus)
+            let toggle = shortcuts.isSearchToggle(event)
+            if let searchEditor, !toggle { searchEditor.selectAll(nil) }
+            else { settings.searchRequest = PanelSearchRequest(action: toggle ? .toggle : .focus) }
         case .reload: browser.reload()
         case .toggleHidden: browser.setShowsHidden(!browser.showsHidden)
         case .open: browser.openItems(selection)
@@ -588,11 +604,11 @@ final class NotchController: NSObject {
         case .copyPath: browser.copyPaths(selection)
         case .reveal: browser.revealInFinder(selection)
         case .rename:
-            if !browser.showsTrash, selection.count == 1, let item = selection.first { browser.beginEditing(.rename(item)) }
+            if !browser.showsTrash, selection.count == 1, let item = selection.first { startEditing(.rename(item)) }
         case .newFolder:
-            if !browser.showsTrash { browser.beginEditing(.createFolder) }
+            if !browser.showsTrash { startEditing(.createFolder) }
         case .newTag:
-            if !browser.showsTrash { browser.beginEditing(.createTag(selection)) }
+            if !browser.showsTrash { startEditing(.createTag(selection)) }
         case .trash:
             if browser.showsTrash {
                 if browser.canPutBack(selection) { browser.putBackItems(selection) }
@@ -611,6 +627,11 @@ final class NotchController: NSObject {
         case .redo: browser.replayFileOperation(.redo)
         }
         return true
+    }
+
+    private func startEditing(_ request: BrowserEdit) {
+        panel?.focusForInteraction()
+        browser.beginEditing(request)
     }
 
     private func handleGalleryArrow(_ event: NSEvent) -> Bool {

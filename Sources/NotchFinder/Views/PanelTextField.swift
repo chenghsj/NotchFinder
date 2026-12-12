@@ -1,9 +1,16 @@
 import AppKit
 import SwiftUI
 
-struct FolderSearchField: NSViewRepresentable {
+struct PanelTextField: NSViewRepresentable {
+    enum Purpose {
+        case search(focused: Binding<Bool>)
+        case edit(selection: NSRange?, submit: () -> Void)
+    }
+
     @Binding var text: String
-    @Binding var focused: Bool
+    let purpose: Purpose
+    let placeholder: String
+    var accessibilityLabel: String?
     let textSize: CGFloat
     let fontStyle: PanelFontStyle
 
@@ -26,16 +33,29 @@ struct FolderSearchField: NSViewRepresentable {
     func makeNSView(context: Context) -> TextField {
         let field = TextField()
         field.isEditable = true
-        field.isBordered = false
-        field.isBezeled = false
-        field.drawsBackground = false
-        field.focusRingType = .none
         field.cell?.usesSingleLineMode = true
         field.setContentHuggingPriority(.defaultLow, for: .horizontal)
         field.setContentCompressionResistancePriority(.defaultLow, for: .horizontal)
         field.delegate = context.coordinator
-        field.didFocus = { [weak coordinator = context.coordinator, weak field] in
-            if let field { coordinator?.readFocus(from: field) }
+        switch purpose {
+        case .search:
+            field.isBordered = false
+            field.isBezeled = false
+            field.drawsBackground = false
+            field.focusRingType = .none
+            field.didFocus = { [weak coordinator = context.coordinator, weak field] in
+                guard let field else { return }
+                (field.window as? NotchPanel)?.searchField = field
+                coordinator?.readFocus(from: field)
+            }
+        case .edit(let selection, _):
+            field.bezelStyle = .roundedBezel
+            field.controlSize = .small
+            // Wait for the new control to join the window. Never reselect on a text update.
+            DispatchQueue.main.async { [weak field] in
+                guard let field, field.delegate != nil else { return }
+                field.focus(selecting: selection)
+            }
         }
         return field
     }
@@ -45,19 +65,21 @@ struct FolderSearchField: NSViewRepresentable {
         coordinator.field = self
         let font = font
         if field.font != font { field.font = font }
-        field.placeholderString = L10n.text("搜尋")
-        field.setAccessibilityLabel(L10n.text("篩選此資料夾"))
+        field.placeholderString = placeholder
+        field.setAccessibilityLabel(accessibilityLabel ?? placeholder)
 
         let editor = field.currentEditor() as? NSTextView
         if editor?.hasMarkedText() != true, field.stringValue != text {
             field.stringValue = text
             editor?.string = text
         }
-        if field.isFocused != focused {
+        if case .search(let focused) = purpose, field.isFocused != focused.wrappedValue {
             DispatchQueue.main.async { [weak field, weak coordinator] in
-                guard let field, let window = field.window, let coordinator else { return }
-                let focused = coordinator.field.focused
-                if field.isFocused != focused { window.makeFirstResponder(focused ? field : nil) }
+                guard let field, let coordinator, field.delegate === coordinator,
+                      case .search(let focused) = coordinator.field.purpose,
+                      field.isFocused != focused.wrappedValue else { return }
+                if focused.wrappedValue { field.focus(selecting: nil) }
+                else { field.window?.makeFirstResponder(nil) }
             }
         }
     }
@@ -71,6 +93,13 @@ struct FolderSearchField: NSViewRepresentable {
         var didFocus: (() -> Void)?
         var isFocused: Bool { currentEditor() != nil || window?.firstResponder === self }
 
+        func focus(selecting selection: NSRange?) {
+            guard let window, window.makeFirstResponder(self),
+                  let editor = currentEditor() as? NSTextView, !editor.hasMarkedText() else { return }
+            if let selection, NSMaxRange(selection) <= editor.string.utf16.count { editor.setSelectedRange(selection) }
+            else { editor.selectAll(nil) }
+        }
+
         override func becomeFirstResponder() -> Bool {
             guard super.becomeFirstResponder() else { return false }
             didFocus?()
@@ -80,9 +109,9 @@ struct FolderSearchField: NSViewRepresentable {
 
     @MainActor
     final class Coordinator: NSObject, NSTextFieldDelegate {
-        var field: FolderSearchField
+        var field: PanelTextField
 
-        init(field: FolderSearchField) {
+        init(field: PanelTextField) {
             self.field = field
         }
 
@@ -92,15 +121,22 @@ struct FolderSearchField: NSViewRepresentable {
             if field.text != input.stringValue { field.text = input.stringValue }
         }
 
+        func control(_ control: NSControl, textView: NSTextView, doCommandBy commandSelector: Selector) -> Bool {
+            guard commandSelector == #selector(NSResponder.insertNewline(_:)), !textView.hasMarkedText(),
+                  case .edit(_, let submit) = field.purpose else { return false }
+            submit()
+            return true
+        }
+
         func controlTextDidEndEditing(_ notification: Notification) {
             if let input = notification.object as? TextField { readFocus(from: input) }
         }
 
         func readFocus(from input: TextField) {
             DispatchQueue.main.async { [weak input, weak self] in
-                guard let self, let input, input.window != nil, input.delegate === self else { return }
-                let focused = input.isFocused
-                if field.focused != focused { field.focused = focused }
+                guard let self, let input, input.window != nil, input.delegate === self,
+                      case .search(let focused) = field.purpose else { return }
+                if focused.wrappedValue != input.isFocused { focused.wrappedValue = input.isFocused }
             }
         }
     }

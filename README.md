@@ -104,7 +104,8 @@ To uninstall, open **Settings → Uninstall** and confirm. Notch Finder moves it
 | Toggle the panel from any app | `⌃⌥N` |
 | Show or hide the clipboard from any app | `⌃⌥V` |
 | Pin or unpin the panel | `⌘⇧P` |
-| Open or focus search in the current file or clipboard view | `⌘F` |
+| Focus file or clipboard search and select the current query | `⌘F` |
+| Clear the focused search field, or hide it if empty | `Esc` |
 | Show or hide search in the current file or clipboard view | `⌘K` |
 | Quick Look / Get Info | `Space` / `⌘I` |
 | Duplicate / New Tag | `⌘D` / `⌃⌘T` |
@@ -112,7 +113,9 @@ To uninstall, open **Settings → Uninstall** and confirm. Notch Finder moves it
 | New tab / Close tab | `⌘T` / `⌘W` |
 | Next tab / Previous tab | `⌃⇥` / `⌃⇧⇥` |
 | Undo / Redo a file operation | `⌘Z` / `⇧⌘Z` |
-| Go to Folder | `⌘⇧G` |
+| Go to Folder and select the path, including from search | `⌘⇧G` |
+| Rename the selected item, leaving the file extension unselected | `Return` |
+| Create a folder with its default name selected | `⌘⇧N` |
 | Open Settings | `⌘,` |
 
 Change key bindings in **Settings → Keyboard Shortcuts**.

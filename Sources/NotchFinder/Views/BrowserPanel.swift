@@ -160,8 +160,12 @@ struct BrowserPanel: View {
         .onChange(of: tabs.active.id) { _, _ in restoreFilterState() }
         .onChange(of: settings.searchRequest) { _, request in
             guard !tabs.showsClipboard, let request else { return }
-            if request.action == .toggle && showsFilter { hideFilter() }
-            else { showFilter() }
+            settings.searchRequest = nil
+            switch request.action {
+            case .cancel: clearOrHideFilter()
+            case .toggle where showsFilter: hideFilter()
+            default: showFilter()
+            }
         }
         .onChange(of: settings.showsClipboardInSidebar) { _, visible in
             if !visible { tabs.closeClipboard() }
@@ -191,8 +195,9 @@ struct BrowserPanel: View {
             if let clipboard {
                 Divider()
                 ClipboardContentsView(rows: clipboard.rows, history: clipboardHistory,
-                                      searchRequest: settings.searchRequest,
+                                      searchRequest: $settings.searchRequest,
                                       interfaceSize: settings.interfaceSize,
+                                      fontStyle: settings.appearance.fontStyle,
                                       listWidth: $settings.clipboardListWidth,
                                       clipboardPaste: clipboardPaste)
                 .background(preset.contentColor)
@@ -211,8 +216,9 @@ struct BrowserPanel: View {
         let listing = browser.listing
         if let request = browser.editing {
             Divider()
-            FileNameEditor(browser: browser, request: request, textSize: panelTextSize)
-                .id(request.title)
+            FileNameEditor(browser: browser, request: request, textSize: panelTextSize,
+                           fontStyle: settings.appearance.fontStyle)
+                .id(browser.editGeneration)
             Divider()
         }
         FileList(browser: browser, settings: settings, listing: listing,
@@ -497,26 +503,17 @@ struct BrowserPanel: View {
         let field = HStack(spacing: 6) {
             toolbarSymbol("magnifyingglass")
                 .foregroundStyle(.secondary)
-            FolderSearchField(text: $browser.filter, focused: $filterFocused,
-                              textSize: panelTextSize, fontStyle: settings.appearance.fontStyle)
+            PanelTextField(text: $browser.filter, purpose: .search(focused: $filterFocused),
+                           placeholder: L10n.text("搜尋"), accessibilityLabel: L10n.text("篩選此資料夾"),
+                           textSize: panelTextSize, fontStyle: settings.appearance.fontStyle)
                 .frame(maxWidth: .infinity)
-                .task {
-                    // Wait for the new field to enter the window's key-view loop.
-                    await Task.yield()
-                    if showsFilter && !Task.isCancelled { filterFocused = true }
-                }
-            Button(L10n.text(isEmpty ? "完成" : "清除篩選"), systemImage: "xmark.circle.fill") {
-                if isEmpty { hideFilter() }
-                else {
-                    browser.filter = ""
-                    filterFocused = true
-                }
-            }
-            .labelStyle(.iconOnly)
-            .imageScale(.medium)
-            .font(.system(size: panelIconSize, weight: .regular))
-            .buttonStyle(.plain)
-            .foregroundStyle(.secondary)
+            Button(L10n.text(isEmpty ? "完成" : "清除篩選"), systemImage: "xmark.circle.fill",
+                   action: clearOrHideFilter)
+                .labelStyle(.iconOnly)
+                .imageScale(.medium)
+                .font(.system(size: panelIconSize, weight: .regular))
+                .buttonStyle(.plain)
+                .foregroundStyle(.secondary)
         }
         .font(settings.panelFont(size: panelTextSize))
         .padding(.horizontal, 8 * toolbarScale)
@@ -561,8 +558,16 @@ struct BrowserPanel: View {
     }
 
     private func showFilter() {
-        if showsFilter { filterFocused = true }
-        else { showsFilter = true }
+        showsFilter = true
+        filterFocused = true
+    }
+
+    private func clearOrHideFilter() {
+        if browser.filter.isEmpty { hideFilter() }
+        else {
+            browser.filter = ""
+            filterFocused = true
+        }
     }
 
     private func hideFilter() {
