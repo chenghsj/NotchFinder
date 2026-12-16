@@ -1629,6 +1629,59 @@ extension AppKitTests.ArchitectureRegressionTests {
         #expect(reads == [first, second, second])
     }
 
+    @Test func silentOperationResumesOnlyPendingVisibleFolderChanges() async throws {
+        let fixture = try TestWorkspace()
+        defer { fixture.cleanUp() }
+        let root = try fixture.createFolder("Root")
+        let child = try fixture.createFolder("Root/Child")
+        let owner = FileBrowser(initialDirectory: root, settings: NotchSettings(defaults: fixture.defaults))
+        let history = owner.fileHistory
+        var reads: [URL] = []
+        let refresh = BrowserContentRefresh(
+            destination: .folder(root), includeHidden: false,
+            source: .init(read: { destination, _ in
+                if case .folder(let folder) = destination { reads.append(folder) }
+                return []
+            }, searchUpdates: SpotlightFileSearch.updates(in:includeHidden:), watch: manualStream),
+            fileHistory: history, deliver: { _ in }
+        )
+        refresh.setActive(true, includeHidden: false, revalidation: .immediately)
+        defer { refresh.setActive(false, includeHidden: false, revalidation: .immediately) }
+        try await waitUntil { reads == [root] }
+        refresh.expand(child)
+        try await waitUntil { reads == [root, child] }
+        reads = []
+        let changed = child.appending(path: "Added.txt").resolvingSymlinksInPath().path
+        await history.performWhenAvailable(from: owner) {
+            refresh.receiveFolderChanges([changed], rescan: false)
+            refresh.receiveFolderChanges([changed], rescan: false)
+            try? await Task.sleep(for: .milliseconds(250))
+            #expect(reads.isEmpty)
+            return nil
+        }
+        try await waitUntil { reads == [child] }
+
+        // The queue can become busy after the debounce has already started.
+        refresh.receiveFolderChanges([changed], rescan: false)
+        await history.performWhenAvailable(from: owner) {
+            try? await Task.sleep(for: .milliseconds(250))
+            #expect(reads == [child])
+            return nil
+        }
+        try await waitUntil { reads == [child, child] }
+        reads = []
+
+        // Switching away discards the pending refresh.
+        refresh.receiveFolderChanges([changed], rescan: false)
+        await history.performWhenAvailable(from: owner) {
+            try? await Task.sleep(for: .milliseconds(250))
+            refresh.setActive(false, includeHidden: false, revalidation: .immediately)
+            return nil
+        }
+        try await Task.sleep(for: .milliseconds(250))
+        #expect(reads.isEmpty)
+    }
+
     @Test func folderEventsRefreshOnlyAffectedExpansionsAndFullRescansRefreshAll() async throws {
         let fixture = try TestWorkspace()
         defer { fixture.cleanUp() }
@@ -1644,7 +1697,7 @@ extension AppKitTests.ArchitectureRegressionTests {
                 if case .folder(let url) = destination { reads[url, default: 0] += 1 }
                 return []
             }, searchUpdates: SpotlightFileSearch.updates(in:includeHidden:), watch: manualStream),
-            fileOperationInProgress: { false }, deliver: { _ in }
+            fileHistory: FileOperationHistory(), deliver: { _ in }
         )
         refresh.setActive(true, includeHidden: false, revalidation: .immediately)
         defer { refresh.setActive(false, includeHidden: false, revalidation: .immediately) }
@@ -1699,7 +1752,7 @@ extension AppKitTests.ArchitectureRegressionTests {
                 feed = continuation
                 subscriptions += 1
                 return stream
-            }, watch: manualStream), fileOperationInProgress: { false }, deliver: { if case .root = $0 { snapshots += 1 } })
+            }, watch: manualStream), fileHistory: FileOperationHistory(), deliver: { if case .root = $0 { snapshots += 1 } })
         refresh.setActive(true, includeHidden: false, revalidation: .immediately)
         defer {
             refresh.setActive(false, includeHidden: false, revalidation: .immediately)

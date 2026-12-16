@@ -33,7 +33,8 @@ final class BrowserContentRefresh {
     @ObservationIgnored private var includeHidden: Bool
     @ObservationIgnored private var active = false
     @ObservationIgnored private var hasLoaded = false
-    @ObservationIgnored private let fileOperationInProgress: () -> Bool
+    @ObservationIgnored private let fileHistory: FileOperationHistory
+    @ObservationIgnored private var waitingForIdle = false
     @ObservationIgnored private var expandedFolders: Set<URL> = []
     @ObservationIgnored private var folderMonitor: FolderChangeMonitor?
     @ObservationIgnored private var entryMonitors: [URL: DirectoryEntryMonitor] = [:]
@@ -46,11 +47,11 @@ final class BrowserContentRefresh {
     @ObservationIgnored private var refreshTask: Task<Void, Never>?
 
     init(destination: FileBrowser.Destination, includeHidden: Bool, source: Source,
-         fileOperationInProgress: @escaping () -> Bool, deliver: @escaping (Change) -> Void) {
+         fileHistory: FileOperationHistory, deliver: @escaping (Change) -> Void) {
         self.destination = destination
         self.includeHidden = includeHidden
         self.source = source
-        self.fileOperationInProgress = fileOperationInProgress
+        self.fileHistory = fileHistory
         self.deliver = deliver
     }
 
@@ -110,6 +111,8 @@ final class BrowserContentRefresh {
 
     func reload(quietly: Bool = false) {
         cancelReads()
+        // This read already covers every change received before it started.
+        cancelPendingRefresh()
         readRoot(quietly: quietly, refreshingExpandedFolders: nil)
     }
 
@@ -265,6 +268,10 @@ final class BrowserContentRefresh {
         folderMonitor = nil
         entryMonitors.removeAll()
         watchedFolders = []
+        cancelPendingRefresh()
+    }
+
+    private func cancelPendingRefresh() {
         refreshTask?.cancel()
         refreshTask = nil
         pendingFolders.removeAll()
@@ -302,12 +309,30 @@ final class BrowserContentRefresh {
     }
 
     private func scheduleRefresh() {
-        guard !pendingFolders.isEmpty, refreshTask == nil, canRefreshFolders else { return }
+        guard active, !pendingFolders.isEmpty, refreshTask == nil, !waitingForIdle, canReadFolders else { return }
+        if fileHistory.isRunning {
+            // A skipped Finder cleanup has no completion message. Observe the queue
+            // itself once, regardless of how many events arrive while it is busy.
+            waitingForIdle = true
+            withObservationTracking {
+                _ = fileHistory.isRunning
+            } onChange: { [weak self] in
+                Task { @MainActor in
+                    guard let self else { return }
+                    self.waitingForIdle = false
+                    self.scheduleRefresh()
+                }
+            }
+            return
+        }
         refreshTask = Task { [weak self] in
             try? await Task.sleep(for: .milliseconds(120))
             guard let self, !Task.isCancelled else { return }
             refreshTask = nil
-            guard canRefreshFolders else { return }
+            guard canReadFolders, !fileHistory.isRunning else {
+                scheduleRefresh()
+                return
+            }
             let folders = pendingFolders
             pendingFolders.removeAll()
             if case .folder(let root) = destination, folders.contains(root) {
@@ -319,7 +344,5 @@ final class BrowserContentRefresh {
     }
 
     // A live Spotlight subscription stays open while its expanded directories change.
-    private var canRefreshFolders: Bool {
-        (rootTask == nil || destination.spotlightSearch != nil) && !fileOperationInProgress()
-    }
+    private var canReadFolders: Bool { rootTask == nil || destination.spotlightSearch != nil }
 }

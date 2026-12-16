@@ -158,7 +158,7 @@ final class FileBrowser {
     @ObservationIgnored let contentSource: BrowserContentRefresh.Source
     @ObservationIgnored private lazy var contentRefresh = BrowserContentRefresh(
         destination: destination, includeHidden: showsHidden, source: contentSource,
-        fileOperationInProgress: { [fileHistory] in fileHistory.isRunning }
+        fileHistory: fileHistory
     ) { [weak self] change in
         self?.applyContentChange(change)
     }
