@@ -27,6 +27,11 @@ struct BrowserSidebar: View {
     private var browser: FileBrowser { tabs.active.browser }
     private var iconSize: CGFloat { panelIconSize + 2 }
     private var rowHeight: CGFloat { max(27, panelIconSize + 11, panelTextSize + 12) }
+    private var favoriteInsertionEdge: CGFloat { (rowHeight / 4).rounded() }
+
+    private func dropDestination(for location: BrowserLocation, in locations: SidebarLocations) -> FileBrowser.DropDestination {
+        location.url == locations.trashDirectory ? .trash : .folder(location.url)
+    }
 
     var body: some View {
         VStack(spacing: 0) {
@@ -137,6 +142,11 @@ struct BrowserSidebar: View {
                         }
                         ForEach(favorites) { location in
                             locationRow(location)
+                                // Only the row's middle moves files into the folder, as in Finder;
+                                // its top and bottom edges still insert new favorites between rows.
+                                .overlay(FileDropRegion(scope: .item(dropDestination(for: location, in: locations)),
+                                                        browser: browser)
+                                    .padding(.vertical, favoriteInsertionEdge))
                                 .onDrag { SidebarFolderDrop.provider(for: location.url) }
                         }
                     }
@@ -163,8 +173,7 @@ struct BrowserSidebar: View {
                         heading(L10n.text("位置"))
                         ForEach(places) { location in
                             locationRow(location, canEject: locations.canEject(location))
-                                .fileDrop(location.url == locations.trashDirectory ? .trash : .folder(location.url),
-                                          browser: browser)
+                                .fileDrop(dropDestination(for: location, in: locations), browser: browser)
                         }
                     }
                 }
