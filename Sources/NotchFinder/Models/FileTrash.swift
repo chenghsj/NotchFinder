@@ -31,7 +31,7 @@ enum FileTrash: Sendable {
 
     // The app uses its configured Trash. Tests can supply a separate, isolated
     // Trash root to the same path-based removal operations.
-    static func originStore(forTrashRoot root: URL) -> Self {
+    private static func originStore(forTrashRoot root: URL) -> Self {
         current.directory?.standardizedFileURL.path == root.standardizedFileURL.path ? current : .isolated(root)
     }
 
@@ -96,8 +96,42 @@ enum FileTrash: Sendable {
 
     func originalURL(for item: URL) -> URL? { originIndex().originalURL(for: item) }
 
+    struct Restorations {
+        fileprivate let origins: OriginIndex
+        fileprivate var restored: [OriginKeys] = []
+
+        // Undo already knows the destination, even if the origin index is missing.
+        mutating func restore<T>(_ item: URL, to knownDestination: URL? = nil,
+                                 move: (URL) throws -> T) throws -> T {
+            let keys = FileTrash.originKeys(for: item)
+            guard let destination = knownDestination ?? keys.flatMap({ origins.originalURL(for: item, keys: $0) }) else {
+                throw LocalFileOperations.Failure(L10n.text("找不到「%@」原本的位置", item.lastPathComponent))
+            }
+            let result = try move(destination)
+            if let keys { restored.append(keys) }
+            return result
+        }
+    }
+
+    // Read once per batch. Moves can succeed independently, including when the
+    // caller ultimately throws a partial failure.
+    func restoring<T>(_ work: (inout Restorations) throws -> T) rethrows -> T {
+        var batch = Restorations(origins: originIndex())
+        defer { forgetOrigins(batch.restored, matching: batch.origins) }
+        return try work(&batch)
+    }
+
+    static func trackingRemoval(_ request: TrashRemovalRequest, in descriptor: Int32, isTrashRoot: Bool,
+                                _ remove: () throws -> Void) rethrows {
+        guard isTrashRoot else { return try remove() }
+        let trash = originStore(forTrashRoot: request.directory)
+        let origins = trash.originIndex()
+        defer { trash.forgetRemovedOrigins(request.items, in: descriptor, matching: origins) }
+        try remove()
+    }
+
     // Recheck the pinned directory even after partial failure or an authorization retry.
-    func forgetRemovedOrigins(_ items: [TrashRemovalRequest.Item], in descriptor: Int32, matching snapshot: OriginIndex) {
+    private func forgetRemovedOrigins(_ items: [TrashRemovalRequest.Item], in descriptor: Int32, matching snapshot: OriginIndex) {
         guard !snapshot.records.isEmpty else { return }
         let removed = items.compactMap { item -> OriginKeys? in
             let keys = item.originKeys
@@ -111,18 +145,19 @@ enum FileTrash: Sendable {
         forgetOrigins(removed, matching: snapshot)
     }
 
-    func forgetOrigins(_ removed: [OriginKeys], matching snapshot: OriginIndex? = nil) {
-        guard !removed.isEmpty else { return }
+    private func forgetOrigins(_ removed: [OriginKeys], matching snapshot: OriginIndex) {
+        guard !removed.isEmpty, !snapshot.records.isEmpty else { return }
         Self.originsLock.withLock {
             var origins = loadOrigins()
+            let originalCount = origins.count
             for keys in removed {
                 for key in [keys.entry, keys.legacy].compactMap({ $0 }) {
-                    if snapshot == nil || origins[key] == snapshot?.records[key] {
+                    if origins[key] == snapshot.records[key] {
                         origins.removeValue(forKey: key)
                     }
                 }
             }
-            saveOrigins(origins)
+            if origins.count != originalCount { saveOrigins(origins) }
         }
     }
 

@@ -613,6 +613,38 @@ extension AppKitTests.FinderFeaturesTests {
         }
     }
 
+    @Test func partialPutBackPreservesTheBlockedOriginAcrossUndoAndRedo() async throws {
+        let fixture = try FeatureTestWorkspace()
+        defer { fixture.cleanUp() }
+        let directory = try fixture.createFolder("Trash")
+        let trash = FileTrash.isolated(directory)
+        let restored = fixture.directory.appending(path: "restored")
+        let blocked = fixture.directory.appending(path: "blocked")
+        try Data([1]).write(to: restored)
+        try Data([2]).write(to: blocked)
+        let first = try trash.move(restored)
+        let second = try trash.move(blocked)
+        try Data([3]).write(to: blocked)
+        let history = FileOperationHistory()
+        let error = await history.perform {
+            try LocalFileOperations.putBack([first, second], from: directory, location: trash)
+        }
+        #expect(error?.contains("blocked") == true)
+        #expect(try Data(contentsOf: restored) == Data([1]))
+        #expect(await history.replay(.undo) == nil)
+        #expect(trash.originalURL(for: first)?.lastPathComponent == "restored")
+        #expect(await history.replay(.redo) == nil)
+        let reopened = FileTrash.isolated(directory)
+        #expect(try Data(contentsOf: restored) == Data([1]))
+        #expect(try Data(contentsOf: blocked) == Data([3]))
+        #expect(try Data(contentsOf: second) == Data([2]))
+        #expect(reopened.originalURL(for: second)?.path == blocked.resolvingSymlinksInPath().path)
+        try FileManager.default.removeItem(at: blocked)
+        _ = try LocalFileOperations.putBack([second], from: directory, location: reopened)
+        #expect(try Data(contentsOf: blocked) == Data([2]))
+        #expect(!FileManager.default.fileExists(atPath: fixture.directory.appending(path: ".notchfinder-trash-origins.plist").path))
+    }
+
     @Test func originCleanupChecksIdentityAndLeavesOtherTrashDirectoriesAlone() throws {
         let fixture = try FeatureTestWorkspace()
         defer { fixture.cleanUp() }

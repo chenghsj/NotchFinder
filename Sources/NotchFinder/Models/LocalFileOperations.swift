@@ -260,25 +260,20 @@ enum LocalFileOperations {
 
     static func putBack(_ items: [URL], from trashDirectory: URL, location: FileTrash = .current) throws -> [FileReversal] {
         let standardizedTrash = trashDirectory.standardizedFileURL.path
-        let origins = location.originIndex()
-        var restored: [FileTrash.OriginKeys] = []
-        defer { location.forgetOrigins(restored, matching: origins) }
-        return try perform(topLevelSources(items), verb: L10n.text("放回原處")) { source in
-            guard source.deletingLastPathComponent().standardizedFileURL.path == standardizedTrash else {
-                throw Failure(L10n.text("找不到「%@」原本的位置", source.lastPathComponent))
+        return try location.restoring { batch in
+            try perform(topLevelSources(items), verb: L10n.text("放回原處")) { source in
+                guard source.deletingLastPathComponent().standardizedFileURL.path == standardizedTrash else {
+                    throw Failure(L10n.text("找不到「%@」原本的位置", source.lastPathComponent))
+                }
+                return try batch.restore(source) { destination in
+                    let parent = destination.deletingLastPathComponent()
+                    var isDirectory: ObjCBool = false
+                    guard FileManager.default.fileExists(atPath: parent.path, isDirectory: &isDirectory), isDirectory.boolValue else {
+                        throw Failure(L10n.text("原來的資料夾「%@」已不存在", parent.lastPathComponent))
+                    }
+                    return try FileReversal.putBack(source, to: destination, location: location)
+                }
             }
-            guard let keys = FileTrash.originKeys(for: source),
-                  let destination = origins.originalURL(for: source, keys: keys) else {
-                throw Failure(L10n.text("找不到「%@」原本的位置", source.lastPathComponent))
-            }
-            let parent = destination.deletingLastPathComponent()
-            var isDirectory: ObjCBool = false
-            guard FileManager.default.fileExists(atPath: parent.path, isDirectory: &isDirectory), isDirectory.boolValue else {
-                throw Failure(L10n.text("原來的資料夾「%@」已不存在", parent.lastPathComponent))
-            }
-            let reversal = try FileReversal.putBack(source, to: destination, location: location)
-            restored.append(keys)
-            return reversal
         }
     }
 
@@ -379,29 +374,26 @@ enum LocalFileOperations {
         var root = stat()
         guard fstat(descriptor, &root) == 0 else { throw posixError() }
         guard root.st_dev == removal.device, root.st_ino == removal.inode else { throw POSIXError(.ESTALE) }
-        let trash = isTrashRoot ? FileTrash.originStore(forTrashRoot: directory) : nil
-        let origins = trash?.originIndex()
-        defer {
-            if let origins { trash?.forgetRemovedOrigins(removal.items, in: descriptor, matching: origins) }
-        }
-        var failures: [String] = []
-        var deniedNames: Set<String> = []
-        for failure in try removal.remove(from: descriptor, progress: progress) {
-            if isTrashRoot && (failure.code == EACCES || failure.code == EPERM) { deniedNames.insert(failure.name) }
-            else { failures.append("\(failure.name)（\(failure.message)）") }
-        }
-        let denied = removal.items.filter { deniedNames.contains($0.name) }
+        try FileTrash.trackingRemoval(removal, in: descriptor, isTrashRoot: isTrashRoot) {
+            var failures: [String] = []
+            var deniedNames: Set<String> = []
+            for failure in try removal.remove(from: descriptor, progress: progress) {
+                if isTrashRoot && (failure.code == EACCES || failure.code == EPERM) { deniedNames.insert(failure.name) }
+                else { failures.append("\(failure.name)（\(failure.message)）") }
+            }
+            let denied = removal.items.filter { deniedNames.contains($0.name) }
 
-        if !denied.isEmpty {
-            progress(.authorizing)
-            let request = TrashRemovalRequest(directory: directory, device: root.st_dev, inode: root.st_ino, items: denied)
-            do { try authorize(request) }
-            catch let error as Failure {
-                failures.append(error.localizedDescription)
-                throw Failure(failures.joined(separator: "\n"), trashRecovery: error.trashRecovery)
-            } catch { failures.append(error.localizedDescription) }
+            if !denied.isEmpty {
+                progress(.authorizing)
+                let request = TrashRemovalRequest(directory: directory, device: root.st_dev, inode: root.st_ino, items: denied)
+                do { try authorize(request) }
+                catch let error as Failure {
+                    failures.append(error.localizedDescription)
+                    throw Failure(failures.joined(separator: "\n"), trashRecovery: error.trashRecovery)
+                } catch { failures.append(error.localizedDescription) }
+            }
+            if !failures.isEmpty { throw Failure(failures.joined(separator: "\n")) }
         }
-        if !failures.isEmpty { throw Failure(failures.joined(separator: "\n")) }
     }
 
     static func topLevelSources(_ items: [URL]) -> [URL] {

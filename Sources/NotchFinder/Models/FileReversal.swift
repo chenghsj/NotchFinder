@@ -150,12 +150,14 @@ struct FileReversal: Sendable {
             return try Self.trash(item, emptyFolderOnly: emptyFolderOnly, unlockOwned: unlockOwned,
                                   identity: current, location: location)
         case .restore(let destination, let emptyFolderOnly, let unlockOwned, let location):
-            let originKey = FileTrash.originKeys(for: item)
-            _ = try Self.withTemporaryUnlock(at: item, matching: current, enabled: unlockOwned) { () -> URL in
-                try FileManager.default.moveItem(at: item, to: destination)
-                return destination
+            try location.restoring { batch in
+                try batch.restore(item, to: destination) { target in
+                    _ = try Self.withTemporaryUnlock(at: item, matching: current, enabled: unlockOwned) {
+                        try FileManager.default.moveItem(at: item, to: target)
+                        return target
+                    }
+                }
             }
-            if let originKey { location.forgetOrigins([originKey]) }
             return Self(item: destination,
                         action: .trash(emptyFolderOnly: emptyFolderOnly, unlockOwned: unlockOwned, location: location),
                         previousIdentity: current)
