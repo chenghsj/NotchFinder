@@ -24,23 +24,20 @@ struct ClipboardContentsView: View {
 
     let rows: [ClipboardHistory.Row]
     let history: ClipboardHistory
-    @Binding var searchRequest: PanelSearchRequest?
+    @Bindable var panelSearch: PanelSearch
     let interfaceSize: FileDisplaySize
     let fontStyle: PanelFontStyle
     @Binding var listWidth: Double?
     let clipboardPaste: ClipboardPaste
     @State private var selectedID: ClipboardHistory.Row.ID?
-    @State private var query = ""
     @State private var filter: Filter = .all
     @State private var matches: ClipboardSearch.Matches?
-    @State private var showsSearch = true
-    @State private var searchFocused = false
 
     private var thumbnailSide: CGFloat { interfaceSize.row.icon + 4 }
 
     var body: some View {
         let candidates = rows.filter { filter.includes($0.contents) }
-        let search = ClipboardSearch(query: query, rows: candidates)
+        let search = ClipboardSearch(query: panelSearch.query, rows: candidates)
         let visibleRows = search.visibleRows(in: candidates, using: matches)
         let selected = visibleRows?.first { $0.id == selectedID } ?? visibleRows?.first
 
@@ -86,19 +83,6 @@ struct ClipboardContentsView: View {
         }
         .frame(maxWidth: .infinity, maxHeight: .infinity)
         .font(.system(size: interfaceSize.panelText))
-        .onChange(of: searchRequest, initial: true) { _, request in
-            guard let request else { return }
-            searchRequest = nil
-            if request.action == .cancel && !query.isEmpty {
-                query = ""
-            } else if request.action != .focus && showsSearch {
-                searchFocused = false
-                query = ""
-                showsSearch = false
-            } else {
-                focusSearch()
-            }
-        }
         .task(id: search) {
             guard visibleRows == nil,
                   let result = try? await search.run(in: candidates), !Task.isCancelled else { return }
@@ -109,11 +93,11 @@ struct ClipboardContentsView: View {
 
     private var searchBar: some View {
         HStack(spacing: 10) {
-            if showsSearch {
+            if panelSearch.isVisible {
                 searchField
             } else {
                 Spacer(minLength: 0)
-                Button(L10n.text("搜尋剪貼簿"), systemImage: "magnifyingglass", action: focusSearch)
+                Button(L10n.text("搜尋剪貼簿"), systemImage: "magnifyingglass", action: panelSearch.focus)
                     .labelStyle(.iconOnly)
             }
             Picker(L10n.text("類型"), selection: $filter) {
@@ -132,12 +116,12 @@ struct ClipboardContentsView: View {
     private var searchField: some View {
         HStack(spacing: 6) {
             Image(systemName: "magnifyingglass").foregroundStyle(.secondary)
-            PanelTextField(text: $query, purpose: .search(focused: $searchFocused),
+            PanelTextField(text: $panelSearch.query, purpose: .search(focused: $panelSearch.isFocused),
                            placeholder: L10n.text("搜尋剪貼簿"), textSize: interfaceSize.panelText,
                            fontStyle: fontStyle)
                 .frame(maxWidth: .infinity)
-            if !query.isEmpty {
-                Button(L10n.text("清除搜尋"), systemImage: "xmark.circle.fill") { query = "" }
+            if !panelSearch.query.isEmpty {
+                Button(L10n.text("清除搜尋"), systemImage: "xmark.circle.fill", action: panelSearch.clearOrHide)
                     .labelStyle(.iconOnly)
                     .buttonStyle(.plain)
                     .foregroundStyle(.secondary)
@@ -146,11 +130,6 @@ struct ClipboardContentsView: View {
         .padding(.horizontal, 8)
         .padding(.vertical, 5)
         .background(.quaternary, in: .rect(cornerRadius: 7))
-    }
-
-    private func focusSearch() {
-        showsSearch = true
-        searchFocused = true
     }
 
     private func historyList(_ visibleRows: [ClipboardHistory.Row], selected: ClipboardHistory.Row) -> some View {

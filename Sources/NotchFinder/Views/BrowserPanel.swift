@@ -76,10 +76,8 @@ struct BrowserPanel: View {
     var onFileDragEnded: () -> Void
     @Environment(\.colorScheme) private var colorScheme
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
-    @State private var showsFilter = false
     @State private var sidebarDragStart: Double?
     @State private var draggedSidebarWidth: Double?
-    @State private var filterFocused = false
 
     private let sidebarDividerWidth: CGFloat = 7
     private var browser: FileBrowser { tabs.active.browser }
@@ -125,7 +123,7 @@ struct BrowserPanel: View {
                     close: close,
                     openSettings: openSettings,
                     confirmEmptyTrash: confirmEmptyTrash,
-                    releaseSearchFocus: { filterFocused = false }
+                    releaseSearchFocus: { browser.search.isFocused = false }
                 )
                 .frame(width: width)
                 sidebarDivider(width: width, maximum: maximum)
@@ -156,17 +154,6 @@ struct BrowserPanel: View {
         .tint(settings.appearance.accentColor(for: colorScheme))
         .fontDesign(settings.appearance.fontStyle.design)
         .modifier(FileSelectionEffect(browser: browser, onChange: onFileSelectionChange))
-        .onChange(of: browser.destination) { _, _ in restoreFilterState() }
-        .onChange(of: tabs.active.id) { _, _ in restoreFilterState() }
-        .onChange(of: settings.searchRequest) { _, request in
-            guard !tabs.showsClipboard, let request else { return }
-            settings.searchRequest = nil
-            switch request.action {
-            case .cancel: clearOrHideFilter()
-            case .toggle where showsFilter: hideFilter()
-            default: showFilter()
-            }
-        }
         .onChange(of: settings.showsClipboardInSidebar) { _, visible in
             if !visible { tabs.closeClipboard() }
         }
@@ -195,7 +182,7 @@ struct BrowserPanel: View {
             if let clipboard {
                 Divider()
                 ClipboardContentsView(rows: clipboard.rows, history: clipboardHistory,
-                                      searchRequest: $settings.searchRequest,
+                                      panelSearch: tabs.activeSearch,
                                       interfaceSize: settings.interfaceSize,
                                       fontStyle: settings.appearance.fontStyle,
                                       listWidth: $settings.clipboardListWidth,
@@ -222,7 +209,7 @@ struct BrowserPanel: View {
             Divider()
         }
         FileList(browser: browser, settings: settings, listing: listing,
-                 releaseSearchFocus: { filterFocused = false }, onFileDragEnded: onFileDragEnded,
+                 releaseSearchFocus: { browser.search.isFocused = false }, onFileDragEnded: onFileDragEnded,
                  columnCustomization: settings.fileListColumnStorage(for: browser.destination))
             .defaultAppStorage(settings.defaults)
             .id(browser.destination)
@@ -301,7 +288,7 @@ struct BrowserPanel: View {
     private var toolbar: some View {
         GeometryReader { geometry in
             PanelGlassToolbar { toolbarContent(width: geometry.size.width) }
-                .animation(filterAnimation, value: showsFilter)
+                .animation(filterAnimation, value: browser.search.isVisible)
         }
         .frame(height: toolbarHeight)
     }
@@ -317,7 +304,7 @@ struct BrowserPanel: View {
         let newTabWidth = showsNewTab ? toolbarButtonSide + trailingSpacing : 0
         let reservedWidth = leadingControls + newTabWidth + 3 * spacing + 2 * inset + titleWidth
         let viewModesWidth = CGFloat(FileDisplayMode.allCases.count) * toolbarButtonSide + 2 * toolbarGroupInset + spacing
-        let toolbarWidth = showsFilter
+        let toolbarWidth = browser.search.isVisible
             ? reservedWidth + viewModesWidth + minimumSearchWidth
             : reservedWidth - titleWidth + viewModesWidth + toolbarButtonSide + 32
         let showsViewModes = width >= toolbarWidth
@@ -355,14 +342,14 @@ struct BrowserPanel: View {
 
     private func searchControl(expandedWidth: CGFloat) -> some View {
         ZStack(alignment: .trailing) {
-            if showsFilter {
+            if browser.search.isVisible {
                 filterBar.id(tabs.active.id).transition(.opacity)
             } else {
-                toolbarButton(L10n.text("篩選此資料夾"), symbol: "magnifyingglass", action: showFilter)
+                toolbarButton(L10n.text("篩選此資料夾"), symbol: "magnifyingglass", action: browser.search.focus)
                     .transition(.opacity)
             }
         }
-        .frame(width: showsFilter ? expandedWidth : toolbarButtonSide, height: toolbarButtonSide)
+        .frame(width: browser.search.isVisible ? expandedWidth : toolbarButtonSide, height: toolbarButtonSide)
     }
 
     private var historyButtons: some View {
@@ -498,17 +485,17 @@ struct BrowserPanel: View {
     }
 
     private var filterBar: some View {
-        @Bindable var browser = self.browser
-        let isEmpty = browser.filter.isEmpty
+        @Bindable var search = browser.search
+        let isEmpty = search.query.isEmpty
         let field = HStack(spacing: 6) {
             toolbarSymbol("magnifyingglass")
                 .foregroundStyle(.secondary)
-            PanelTextField(text: $browser.filter, purpose: .search(focused: $filterFocused),
+            PanelTextField(text: $search.query, purpose: .search(focused: $search.isFocused),
                            placeholder: L10n.text("搜尋"), accessibilityLabel: L10n.text("篩選此資料夾"),
                            textSize: panelTextSize, fontStyle: settings.appearance.fontStyle)
                 .frame(maxWidth: .infinity)
             Button(L10n.text(isEmpty ? "完成" : "清除篩選"), systemImage: "xmark.circle.fill",
-                   action: clearOrHideFilter)
+                   action: search.clearOrHide)
                 .labelStyle(.iconOnly)
                 .imageScale(.medium)
                 .font(.system(size: panelIconSize, weight: .regular))
@@ -521,7 +508,7 @@ struct BrowserPanel: View {
         return searchFieldSurface(field)
             .overlay {
                 Capsule()
-                    .strokeBorder(filterFocused ? Color.accentColor.opacity(0.8) : .clear, lineWidth: 2)
+                    .strokeBorder(search.isFocused ? Color.accentColor.opacity(0.8) : .clear, lineWidth: 2)
                     .allowsHitTesting(false)
             }
     }
@@ -555,30 +542,6 @@ struct BrowserPanel: View {
             }
         }
         .modifier(PanelFooterStyle(textSize: panelTextSize - 1))
-    }
-
-    private func showFilter() {
-        showsFilter = true
-        filterFocused = true
-    }
-
-    private func clearOrHideFilter() {
-        if browser.filter.isEmpty { hideFilter() }
-        else {
-            browser.filter = ""
-            filterFocused = true
-        }
-    }
-
-    private func hideFilter() {
-        filterFocused = false
-        showsFilter = false
-        browser.filter = ""
-    }
-
-    private func restoreFilterState() {
-        filterFocused = false
-        showsFilter = !browser.filter.isEmpty
     }
 
     private func toolbarButton(_ title: String, symbol: String, selected: Bool = false,

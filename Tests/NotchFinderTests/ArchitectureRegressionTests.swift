@@ -982,13 +982,55 @@ extension AppKitTests.ArchitectureRegressionTests {
         }
     }
 
+    @Test func searchToggleFollowsTheVisibleViewAndPreservesOtherTabs() async throws {
+        try await withEditingPanel { controller, panel in
+            let tabs = controller.tabs
+            let first = tabs.active
+            let toggle = KeyShortcut(kVK_ANSI_K, "k", .command)
+            #expect(!tabs.activeSearch.isVisible)
+            try pressShortcut(toggle, in: panel)
+            try await waitUntil { panel.searchEditor != nil }
+            let editor = try #require(panel.searchEditor)
+            editor.insertText("report", replacementRange: editor.selectedRange())
+            try await waitUntil { first.browser.filter == "report" }
+
+            tabs.showClipboard()
+            #expect(tabs.activeSearch.isVisible)
+            try pressShortcut(toggle, in: panel)
+            try await waitUntil { !tabs.activeSearch.isVisible && panel.searchEditor == nil }
+            try pressShortcut(toggle, in: panel)
+            try await waitUntil { panel.searchEditor != nil }
+            let clipboard = try #require(panel.searchEditor)
+            clipboard.insertText("clip", replacementRange: clipboard.selectedRange())
+            try await waitUntil { tabs.activeSearch.query == "clip" }
+            try pressShortcut(toggle, in: panel)
+            try await waitUntil { panel.searchEditor == nil }
+            #expect(tabs.activeSearch.query.isEmpty)
+            #expect(first.browser.filter == "report")
+
+            tabs.add()
+            #expect(!tabs.activeSearch.isVisible && controller.browser.filter.isEmpty)
+            tabs.select(first.id)
+            #expect(tabs.activeSearch.isVisible && !tabs.activeSearch.isFocused)
+            try press(.filter, in: panel)
+            let restored = try await activeEditor(in: panel, text: "report")
+            #expect(restored.selectedRange() == NSRange(location: 0, length: 6))
+            try pressShortcut(toggle, in: panel)
+            try await waitUntil { panel.searchEditor == nil }
+            #expect(!tabs.activeSearch.isVisible && first.browser.filter.isEmpty)
+        }
+    }
+
     private func activeEditor(in panel: NotchPanel, text: String) async throws -> NSTextView {
         try await waitUntil { panel.isEditingText && (panel.firstResponder as? NSTextView)?.string == text }
         return try #require(panel.firstResponder as? NSTextView)
     }
 
     private func press(_ command: PanelCommand, in panel: NotchPanel) throws {
-        let key = command.defaultShortcut
+        try pressShortcut(command.defaultShortcut, in: panel)
+    }
+
+    private func pressShortcut(_ key: KeyShortcut, in panel: NotchPanel) throws {
         let event = try #require(NSEvent.keyEvent(with: .keyDown, location: .zero, modifierFlags: key.modifiers,
                                                  timestamp: 0, windowNumber: panel.windowNumber, context: nil,
                                                  characters: key.characters, charactersIgnoringModifiers: key.characters,

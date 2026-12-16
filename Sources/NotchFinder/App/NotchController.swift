@@ -542,8 +542,14 @@ final class NotchController: NSObject {
             return false
         }
         let searchEditor = editingText ? panel?.searchEditor : nil
-        if searchEditor != nil, command == .close, panel?.preview.isVisible != true {
-            if !event.isARepeat { settings.searchRequest = PanelSearchRequest(action: .cancel) }
+        if let searchEditor, command == .close, panel?.preview.isVisible != true {
+            if !event.isARepeat {
+                let search = tabs.activeSearch
+                search.clearOrHide()
+                // Typing and clearing in one update can leave SwiftUI with the
+                // original empty query and no reason to redraw the field editor.
+                if search.isVisible { searchEditor.string = search.query }
+            }
             return true
         }
         let goFromSearch = command == .goToFolder && searchEditor != nil
@@ -587,9 +593,9 @@ final class NotchController: NSObject {
         case .goToFolder: startEditing(.goToFolder)
         case .filter:
             panel?.focusForInteraction()
-            let toggle = shortcuts.isSearchToggle(event)
-            if let searchEditor, !toggle { searchEditor.selectAll(nil) }
-            else { settings.searchRequest = PanelSearchRequest(action: toggle ? .toggle : .focus) }
+            if shortcuts.isSearchToggle(event) { tabs.activeSearch.toggle() }
+            else if let searchEditor { searchEditor.selectAll(nil) }
+            else { tabs.activeSearch.focus() }
         case .reload: browser.reload()
         case .toggleHidden: browser.setShowsHidden(!browser.showsHidden)
         case .open: browser.openItems(selection)

@@ -134,14 +134,12 @@ final class FileBrowser {
     private(set) var isFiltering = false
     private var filteredEntries: [FileEntry]?
     @ObservationIgnored private var filterTask: Task<Void, Never>?
-    var filter = "" {
-        didSet {
-            guard filter != oldValue else { return }
-            let wasFiltering = isFiltering
-            updateFilter()
-            pruneExpandedFolders()
-            if wasFiltering && !isLoading { applyPendingExtractedSelection(fromRoot: false) }
-        }
+    @ObservationIgnored private(set) lazy var search = PanelSearch { [weak self] in
+        self?.filterDidChange()
+    }
+    var filter: String {
+        get { search.query }
+        set { search.query = newValue }
     }
     var editText = ""
     var editTagColor: FinderTagColor = .red
@@ -217,6 +215,13 @@ final class FileBrowser {
     deinit { filterTask?.cancel() }
 
     var displayedEntries: [FileEntry] { filteredEntries ?? entries }
+
+    private func filterDidChange() {
+        let wasFiltering = isFiltering
+        updateFilter()
+        pruneExpandedFolders()
+        if wasFiltering && !isLoading { applyPendingExtractedSelection(fromRoot: false) }
+    }
 
     private func updateFilter() {
         filterTask?.cancel()
@@ -894,7 +899,7 @@ final class FileBrowser {
         pruneExpandedFolders()
         editing = nil
         inspectedItems = nil
-        filter = ""
+        search.hide()
         contentRefresh.navigate(to: target, readWhenInactive: readWhenInactive)
         onDirectoryChange?()
     }

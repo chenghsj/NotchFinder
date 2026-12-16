@@ -3,13 +3,6 @@ import Foundation
 import Observation
 import SwiftUI
 
-struct PanelSearchRequest: Equatable {
-    enum Action { case focus, toggle, cancel }
-
-    let action: Action
-    private let id = UUID()
-}
-
 enum PanelAnimationSpeed: String, CaseIterable {
     case fast, standard, off
 
@@ -257,7 +250,6 @@ final class NotchSettings {
     }
 
     var panelPinned = false
-    var searchRequest: PanelSearchRequest?
 
     init(defaults: UserDefaults = .standard) {
         self.defaults = defaults

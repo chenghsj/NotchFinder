@@ -18,7 +18,9 @@ final class BrowserTabs {
     @ObservationIgnored private var isPanelVisible = false
     private(set) var items: [Tab]
     private(set) var active: Tab
-    private(set) var showsClipboard = false
+    private var clipboardSearch: PanelSearch?
+    var showsClipboard: Bool { clipboardSearch != nil }
+    var activeSearch: PanelSearch { clipboardSearch ?? active.browser.search }
     @ObservationIgnored var onLeaveFileContent: (() -> Void)?
 
     init(initialDirectory: URL?, initialSearch: SpotlightFileSearch.Scope? = nil, settings: NotchSettings, clipboardHistory: ClipboardHistory,
@@ -70,7 +72,8 @@ final class BrowserTabs {
             onLeaveFileContent?()
             active.browser.cancelEditing()
             active.browser.dismissInfo()
-            showsClipboard = true
+            active.browser.search.isFocused = false
+            clipboardSearch = PanelSearch(visible: true)
             updateActiveContent(revalidation: .quietly)
             rememberLocation()
         }
@@ -151,8 +154,9 @@ final class BrowserTabs {
         active.browser.setContentActive(false, revalidation: .afterDelay)
         active.browser.cancelEditing()
         active.browser.dismissInfo()
-        showsClipboard = false
+        clipboardSearch = nil
         active = tab
+        tab.browser.search.restoreAfterTabSwitch()
         updateActiveContent(revalidation: .afterDelay)
         tab.browser.enableFileIcons()
         rememberLocation()
@@ -164,7 +168,7 @@ final class BrowserTabs {
             change(browser)
             return
         }
-        showsClipboard = false
+        clipboardSearch = nil
         updateActiveContent(revalidation: .quietly)
         change(browser)
         rememberLocation()
