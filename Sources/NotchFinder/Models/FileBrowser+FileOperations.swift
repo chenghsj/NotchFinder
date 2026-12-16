@@ -277,65 +277,6 @@ extension FileBrowser {
         updateFiles { try LocalFileOperations.compress(chosen) }
     }
 
-    func extractArchives(_ archives: [FileEntry]) {
-        guard !archives.isEmpty else { return }
-        let origin = destination
-        let trashLocation = self.trashLocation
-        let queued = isUpdatingFiles
-        let targets = archives.map { entry in
-            let identity = queued ? try? FileReversal.Identity(at: entry.url.resolvingSymlinksInPath()) : nil
-            return (url: entry.url, name: entry.name, identity: identity)
-        }
-        fileHistory.enqueue(from: self) { [weak self, fileHistory] in
-            let batch = await Task.detached(priority: .userInitiated) {
-                var extractedURLs: [URL] = []
-                var reversals: [FileReversal] = []
-                var externalArchives: [(url: URL, name: String)] = []
-                var errors: [String] = []
-
-                for target in targets {
-                    do {
-                        if queued {
-                            guard let identity = target.identity,
-                                  try FileReversal.Identity(at: target.url.resolvingSymlinksInPath()) == identity else {
-                                throw FileReversal.MissingItem(target.url)
-                            }
-                        }
-                        switch try LocalFileOperations.extractArchive(target.url, trashLocation: trashLocation) {
-                        case .extracted(let published, let reversal):
-                            extractedURLs.append(published)
-                            reversals.append(reversal)
-                        case .requiresExternalApplication:
-                            externalArchives.append((target.url, target.name))
-                        }
-                    } catch let error as LocalFileOperations.Failure {
-                        reversals.append(contentsOf: error.reversals)
-                        errors.append(error.localizedDescription)
-                    } catch {
-                        errors.append(L10n.text("無法解壓縮「%@」：%@", target.name, error.localizedDescription))
-                    }
-                }
-                return (
-                    extractedURLs: extractedURLs,
-                    reversals: reversals,
-                    externalArchives: externalArchives,
-                    errors: errors
-                )
-            }.value
-
-            fileHistory.record(batch.reversals)
-            var errors = batch.errors
-            for external in batch.externalArchives {
-                let opened = self?.openExternalURL(external.url) ?? NSWorkspace.shared.open(external.url)
-                if !opened {
-                    errors.append(L10n.text("無法開啟「%@」", String(describing: external.name)))
-                }
-            }
-            let message = errors.isEmpty ? nil : errors.joined(separator: "\n")
-            return .extracted(from: origin, items: batch.extractedURLs, message: message)
-        }
-    }
-
     func duplicateItems(_ items: Set<URL>) {
         guard !showsTrash else { return }
         let chosen = urls(for: items)

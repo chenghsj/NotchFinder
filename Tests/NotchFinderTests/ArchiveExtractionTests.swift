@@ -45,6 +45,50 @@ extension AppKitTests.ArchiveExtractionTests {
         }
     }
 
+    @Test(arguments: [false, true])
+    func mixedOpenKeepsAllFailuresAndOnlyUndoesExtractedFiles(queued: Bool) async throws {
+        let fixture = try ArchiveTestWorkspace()
+        defer { fixture.cleanUp() }
+        let folder = try fixture.createFolder("Mixed")
+        let trash = try fixture.createFolder("Trash")
+        let archive = folder.appending(path: "Report.txt.xz")
+        try ((Data("report".utf8) as NSData).compressed(using: .lzma) as Data).write(to: archive)
+        for name in ["Notes.txt", "Other.txt"] { try Data().write(to: folder.appending(path: name)) }
+        // An encrypted Apple Archive is delegated only after header inspection.
+        try Data("AEA1test".utf8).write(to: folder.appending(path: "Secret.aar"))
+        try Data("broken".utf8).write(to: folder.appending(path: "Bad.zip"))
+        let browser = FileBrowser(initialDirectory: folder, settings: NotchSettings(defaults: fixture.defaults))
+        browser.defaultApplicationBundleIdentifier = { _ in ArchiveExtraction.archiveUtilityBundleIdentifier }
+        browser.trashLocation = .isolated(trash)
+        var attempts: [String] = []
+        browser.openExternalURL = { attempts.append($0.lastPathComponent); return false }
+        browser.reload()
+        try await waitUntil { !browser.isLoading }
+
+        let documents = Set(browser.entries.filter { $0.url.pathExtension == "txt" }.map(\.id))
+        browser.openItems(documents)
+        #expect(browser.openError?.contains("Notes.txt") == true)
+        #expect(browser.openError?.contains("Other.txt") == true)
+        attempts.removeAll()
+        let finish = queued ? browser.fileHistory.reserve(from: browser) : nil
+        #expect((finish != nil) == queued)
+        browser.openItems(Set(browser.entries.map(\.id)))
+        #expect(attempts.sorted() == ["Notes.txt", "Other.txt"])
+        finish? { .files("Previous operation") }
+        try await waitUntil { !browser.isUpdatingFiles && !browser.isLoading }
+        let message = try #require(browser.openError)
+        for name in ["Notes.txt", "Other.txt", "Secret.aar", "Bad.zip"] {
+            #expect(message.contains(name))
+        }
+        #expect(!message.contains("Previous operation"))
+        #expect(attempts.sorted() == ["Notes.txt", "Other.txt", "Secret.aar"])
+        #expect(browser.selection.map(\.lastPathComponent) == ["Report.txt"])
+        browser.replayFileOperation(.undo)
+        try await waitUntil { !browser.isUpdatingFiles && !browser.isLoading }
+        #expect(browser.entries.map(\.name).sorted() == ["Bad.zip", "Notes.txt", "Other.txt", "Report.txt.xz", "Secret.aar"])
+        #expect(!browser.fileHistory.canReplay(.undo))
+    }
+
     @Test func queuedExpansionSelectsResultAfterLargeFolderSearch() async throws {
         let fixture = try ArchiveTestWorkspace()
         defer { fixture.cleanUp() }
@@ -122,7 +166,7 @@ extension AppKitTests.ArchiveExtractionTests {
         let targetZip = targetDir.appending(path: singleZip.lastPathComponent)
         try FileManager.default.moveItem(at: singleZip, to: targetZip)
 
-        guard case .extracted(let firstExtracted, _) = try LocalFileOperations.extractArchive(
+        guard case .extracted(let firstExtracted, _) = try ArchiveExtraction.extract(
             targetZip, trashLocation: isolatedTrash
         ) else {
             Issue.record("Expected direct extraction for unencrypted single-folder ZIP")
@@ -137,7 +181,7 @@ extension AppKitTests.ArchiveExtractionTests {
         #expect(readLen == attrValue.count && restoredAttr == attrValue)
 
         // Second extraction must not overwrite existing folder and must preserve ".2" before " 2"
-        guard case .extracted(let secondExtracted, _) = try LocalFileOperations.extractArchive(
+        guard case .extracted(let secondExtracted, _) = try ArchiveExtraction.extract(
             targetZip, trashLocation: isolatedTrash
         ) else {
             Issue.record("Expected non-overwriting second extraction")
@@ -155,7 +199,7 @@ extension AppKitTests.ArchiveExtractionTests {
         let multiZip = targetDir.appending(path: "BundleItems.zip")
         try FileManager.default.moveItem(at: multiZipSource, to: multiZip)
 
-        guard case .extracted(let wrappedFolder, _) = try LocalFileOperations.extractArchive(
+        guard case .extracted(let wrappedFolder, _) = try ArchiveExtraction.extract(
             multiZip, trashLocation: isolatedTrash
         ) else {
             Issue.record("Expected folder-wrapped extraction for multi-item ZIP")
@@ -184,7 +228,7 @@ extension AppKitTests.ArchiveExtractionTests {
         // 1. Compound .tar.gz wraps multi-item contents into "archive-v1", not "archive-v1.tar"
         let tarGz = outDir.appending(path: "archive-v1.tar.gz")
         try runTool("/usr/bin/tar", arguments: ["-czf", tarGz.path, "-C", buildDir.path, "one.txt", "two.txt"])
-        guard case .extracted(let extractedTarGz, _) = try LocalFileOperations.extractArchive(
+        guard case .extracted(let extractedTarGz, _) = try ArchiveExtraction.extract(
             tarGz, trashLocation: isolatedTrash
         ) else {
             Issue.record("Expected .tar.gz extraction")
@@ -196,7 +240,7 @@ extension AppKitTests.ArchiveExtractionTests {
         // 2. .7z archive
         let archive7z = outDir.appending(path: "single.7z")
         try runTool("/usr/bin/tar", arguments: ["-cf", archive7z.path, "--format", "7zip", "-C", buildDir.path, "one.txt"])
-        guard case .extracted(let extracted7z, _) = try LocalFileOperations.extractArchive(
+        guard case .extracted(let extracted7z, _) = try ArchiveExtraction.extract(
             archive7z, trashLocation: isolatedTrash
         ) else {
             Issue.record("Expected .7z extraction")
@@ -211,7 +255,7 @@ extension AppKitTests.ArchiveExtractionTests {
         try runTool("/usr/bin/gzip", arguments: ["-k", gzSource.path])
         let gzArchive = outDir.appending(path: "server.log.gz")
         try FileManager.default.moveItem(at: buildDir.appending(path: "server.log.gz"), to: gzArchive)
-        guard case .extracted(let extractedGz, _) = try LocalFileOperations.extractArchive(
+        guard case .extracted(let extractedGz, _) = try ArchiveExtraction.extract(
             gzArchive, trashLocation: isolatedTrash
         ) else {
             Issue.record("Expected .gz stream extraction")
@@ -225,7 +269,7 @@ extension AppKitTests.ArchiveExtractionTests {
         try runTool("/usr/bin/bzip2", arguments: ["-k", bz2Source.path])
         let bz2Archive = outDir.appending(path: "table.csv.bz2")
         try FileManager.default.moveItem(at: buildDir.appending(path: "table.csv.bz2"), to: bz2Archive)
-        guard case .extracted(let extractedBz2, _) = try LocalFileOperations.extractArchive(
+        guard case .extracted(let extractedBz2, _) = try ArchiveExtraction.extract(
             bz2Archive, trashLocation: isolatedTrash
         ) else {
             Issue.record("Expected .bz2 stream extraction")
@@ -237,7 +281,7 @@ extension AppKitTests.ArchiveExtractionTests {
         let xzArchive = outDir.appending(path: "payload.json.xz")
         let compressedLZMA = try (Data("{\"ok\":true}".utf8) as NSData).compressed(using: .lzma) as Data
         try compressedLZMA.write(to: xzArchive)
-        guard case .extracted(let extractedXz, _) = try LocalFileOperations.extractArchive(
+        guard case .extracted(let extractedXz, _) = try ArchiveExtraction.extract(
             xzArchive, trashLocation: isolatedTrash
         ) else {
             Issue.record("Expected .xz stream extraction")
@@ -276,7 +320,7 @@ extension AppKitTests.ArchiveExtractionTests {
         }
         try #require(qResult == 0)
 
-        guard case .extracted(let extractedPkg, _) = try LocalFileOperations.extractArchive(
+        guard case .extracted(let extractedPkg, _) = try ArchiveExtraction.extract(
             tarArchive, trashLocation: isolatedTrash
         ) else {
             Issue.record("Expected quarantined tar extraction")
@@ -296,7 +340,7 @@ extension AppKitTests.ArchiveExtractionTests {
         let evilZip = workDir.appending(path: "evil.zip")
         try writeSymlinkEscapeZip(to: evilZip)
         #expect(throws: LocalFileOperations.Failure.self) {
-            _ = try LocalFileOperations.extractArchive(evilZip, trashLocation: isolatedTrash)
+            _ = try ArchiveExtraction.extract(evilZip, trashLocation: isolatedTrash)
         }
         #expect(!FileManager.default.fileExists(atPath: fixture.directory.appending(path: "pwned.txt").path))
         #expect(!FileManager.default.fileExists(atPath: workDir.appending(path: "pwned.txt").path))

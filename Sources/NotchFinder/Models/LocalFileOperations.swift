@@ -348,10 +348,6 @@ enum LocalFileOperations {
         return [.removeNewItem(archive)]
     }
 
-    static func extractArchive(_ archive: URL, trashLocation: FileTrash = .current) throws -> ArchiveExtraction.Outcome {
-        try ArchiveExtraction.extract(archive, trashLocation: trashLocation)
-    }
-
     static func trash(_ items: [URL]) throws -> [FileReversal] {
         try perform(topLevelSources(items), verb: L10n.text("移到垃圾桶")) { try .trash($0) }
     }

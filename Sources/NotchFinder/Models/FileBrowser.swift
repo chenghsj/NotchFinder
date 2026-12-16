@@ -541,34 +541,12 @@ final class FileBrowser {
 
     private func openEntries(_ chosen: [FileEntry]) {
         guard !chosen.isEmpty else { return }
+        recordOpen()
         if chosen.count == 1, let item = chosen.first, item.isFolder {
-            recordOpen()
             navigate(to: item.url)
             return
         }
-        recordOpen()
-        let trashDirectory = sidebar.trashDirectory
-        let resolveDefaultApp = defaultApplicationBundleIdentifier
-        var archivesToExtract: [FileEntry] = []
-        var externalItems: [FileEntry] = []
-        for item in chosen {
-            if !item.isFolder,
-               ArchiveExtraction.shouldExtractInPlace(
-                   item.url,
-                   trashDirectory: trashDirectory,
-                   defaultApplicationBundleID: resolveDefaultApp
-               ) {
-                archivesToExtract.append(item)
-            } else {
-                externalItems.append(item)
-            }
-        }
-        for item in externalItems where !openExternalURL(item.url) {
-            openError = L10n.text("無法開啟「%@」", String(describing: item.name))
-        }
-        if !archivesToExtract.isEmpty {
-            extractArchives(archivesToExtract)
-        }
+        OpenSelection.open(chosen, in: self)
     }
 
     func showPreview(_ items: Set<URL>) {
