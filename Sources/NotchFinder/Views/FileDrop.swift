@@ -25,6 +25,9 @@ struct FileDropRegion: NSViewRepresentable {
 
     let scope: Scope
     let browser: FileBrowser
+    /// When set, the region reports whether it is the drop target instead of drawing its own highlight,
+    /// so a caller whose region is smaller than its row can highlight the whole row.
+    var onTargetChange: ((Bool) -> Void)?
 
     func makeNSView(context: Context) -> Receiver {
         let view = Receiver()
@@ -36,6 +39,7 @@ struct FileDropRegion: NSViewRepresentable {
     func updateNSView(_ view: Receiver, context: Context) {
         view.scope = scope
         view.browser = browser
+        view.onTargetChange = onTargetChange
         let fill = Color.accentColor.opacity(0.22).resolve(in: context.environment)
         view.highlightColor = NSColor(cgColor: fill.cgColor)
     }
@@ -80,14 +84,22 @@ struct FileDropRegion: NSViewRepresentable {
         private var folderDropReadyAt: ContinuousClock.Instant?
         private var destination: FileBrowser.DropDestination?
         private var sameVolume = false
+        var onTargetChange: ((Bool) -> Void)?
         private var highlight: NSRect? {
-            didSet { if oldValue != highlight { needsDisplay = true } }
+            didSet {
+                guard oldValue != highlight else { return }
+                if let onTargetChange {
+                    if (oldValue == nil) != (highlight == nil) { onTargetChange(highlight != nil) }
+                } else {
+                    needsDisplay = true
+                }
+            }
         }
 
         override func hitTest(_ point: NSPoint) -> NSView? { nil }
 
         override func draw(_ dirtyRect: NSRect) {
-            if let highlight, let highlightColor {
+            if onTargetChange == nil, let highlight, let highlightColor {
                 highlightColor.setFill()
                 NSBezierPath(roundedRect: highlight, xRadius: 6, yRadius: 6).fill()
             }

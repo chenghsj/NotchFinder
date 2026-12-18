@@ -21,6 +21,7 @@ struct BrowserSidebar: View {
 
     @Environment(\.colorScheme) private var colorScheme
     @State private var dropIndex: Int?
+    @State private var fileDropFavorite: URL?
     @State private var hoveredEjectVolume: BrowserLocation.ID?
     @State private var ejectError: (title: String, message: String)?
 
@@ -142,11 +143,21 @@ struct BrowserSidebar: View {
                         }
                         ForEach(favorites) { location in
                             locationRow(location)
+                                .background {
+                                    if fileDropFavorite == location.url {
+                                        RoundedRectangle(cornerRadius: 8, style: .continuous)
+                                            .fill(Color.accentColor.opacity(0.22))
+                                    }
+                                }
                                 // Only the row's middle moves files into the folder, as in Finder;
                                 // its top and bottom edges still insert new favorites between rows.
+                                // The highlight still covers the whole row, like a selection.
                                 .overlay(FileDropRegion(scope: .item(dropDestination(for: location, in: locations)),
-                                                        browser: browser)
-                                    .padding(.vertical, favoriteInsertionEdge))
+                                                        browser: browser) { targeted in
+                                    if targeted { fileDropFavorite = location.url }
+                                    else if fileDropFavorite == location.url { fileDropFavorite = nil }
+                                }
+                                .padding(.vertical, favoriteInsertionEdge))
                                 .onDrag { SidebarFolderDrop.provider(for: location.url) }
                         }
                     }
