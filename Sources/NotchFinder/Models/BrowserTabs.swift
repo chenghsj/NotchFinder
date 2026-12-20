@@ -115,7 +115,11 @@ final class BrowserTabs {
     }
 
     func add() {
-        let browser = FileBrowser(initialDirectory: active.browser.directory, sidebar: active.browser.sidebar,
+        addTab(at: active.browser.directory)
+    }
+
+    func addTab(at directory: URL) {
+        let browser = FileBrowser(initialDirectory: directory, sidebar: active.browser.sidebar,
                                   settings: settings, contentSource: contentSource, fileHistory: fileHistory)
         browser.onPreview = active.browser.onPreview
         browser.onConfirmDeletion = active.browser.onConfirmDeletion
@@ -185,6 +189,7 @@ final class BrowserTabs {
     }
 
     private func trackLocation(of browser: FileBrowser) {
+        browser.onOpenInNewTab = { [weak self] in self?.addTab(at: $0) }
         browser.onDirectoryChange = { [weak self, weak browser] in
             guard let self, self.active.browser === browser else { return }
             self.rememberLocation()

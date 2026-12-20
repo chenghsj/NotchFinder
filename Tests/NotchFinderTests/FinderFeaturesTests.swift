@@ -157,6 +157,46 @@ extension AppKitTests.FinderFeaturesTests {
         #expect(browser.moveIconSelection(columns: 1, rows: 0) && selected() == ["A"])
     }
 
+    @Test func foldersOpenInNewTabsAndCommandDigitsSwitchTheView() async throws {
+        let fixture = try FeatureTestWorkspace()
+        defer { fixture.cleanUp() }
+        for name in ["First", "Second"] { _ = try fixture.createFolder(name) }
+        try Data([1]).write(to: fixture.directory.appending(path: "Note.txt"))
+        let settings = NotchSettings(defaults: fixture.defaults)
+        let clipboard = ClipboardHistory(defaults: fixture.defaults, storageURL: fixture.directory.appending(path: "clipboard.plist"))
+        let tabs = BrowserTabs(initialDirectory: fixture.directory, settings: settings, clipboardHistory: clipboard)
+        let browser = tabs.active.browser
+        tabs.setPanelVisible(true)
+        try await waitUntil { browser.entries.count == 3 }
+        // Entries carry the URLs the folder listing returned.
+        func listed(_ name: String) throws -> URL {
+            try #require(browser.entries.first { $0.url.lastPathComponent == name }).id
+        }
+        let (first, second, file) = (try listed("First"), try listed("Second"), try listed("Note.txt"))
+
+        #expect(!browser.canOpenInNewTabs([]) && !browser.canOpenInNewTabs([file]) && !browser.canOpenInNewTabs([first, file]))
+        browser.openInNewTabs([first, file])
+        #expect(tabs.items.count == 1)
+        #expect(browser.canOpenInNewTabs([first, second]))
+        browser.openInNewTabs([first])
+        #expect(tabs.items.count == 2 && tabs.active.browser !== browser)
+        #expect(tabs.active.browser.directory.lastPathComponent == "First")
+        #expect(browser.directory == FileBrowser.canonicalFolderURL(fixture.directory))
+        tabs.active.browser.openInNewTabs([])
+        #expect(tabs.items.count == 2)
+
+        let shortcuts = PanelShortcuts(defaults: fixture.defaults)
+        let modes: [(String, UInt16, FileDisplayMode)] = [("1", 18, .icons), ("2", 19, .list), ("3", 20, .columns), ("4", 21, .gallery)]
+        for (character, keyCode, mode) in modes {
+            let event = try #require(NSEvent.keyEvent(with: .keyDown, location: .zero, modifierFlags: .command,
+                                                      timestamp: 0, windowNumber: 0, context: nil, characters: character,
+                                                      charactersIgnoringModifiers: character, isARepeat: false, keyCode: keyCode))
+            let command = try #require(shortcuts.command(for: event))
+            #expect(command.displayMode == mode && !command.title.isEmpty)
+        }
+        #expect(PanelCommand.open.displayMode == nil)
+    }
+
     @Test func sortSelectionResetsTableSortAndFileInfoSkipsSymlinks() async throws {
         let fixture = try FeatureTestWorkspace()
         defer { fixture.cleanUp() }

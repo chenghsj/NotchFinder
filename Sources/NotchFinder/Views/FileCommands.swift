@@ -9,6 +9,9 @@ struct FileCommands: View {
         if !items.isEmpty {
             if !browser.showsTrash {
                 Button(L10n.text("開啟")) { browser.openItems(items) }
+                if browser.canOpenInNewTabs(items) {
+                    Button(L10n.text("在新分頁中開啟")) { browser.openInNewTabs(items) }
+                }
                 OpenWithMenu(browser: browser, items: items).id(items)
                 if items.count == 1, let item = items.first, DiskImageInstall.canInstall(item) {
                     Button(L10n.text("安裝到「應用程式」")) {

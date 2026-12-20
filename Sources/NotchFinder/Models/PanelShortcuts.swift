@@ -69,6 +69,7 @@ enum PanelCommand: String, CaseIterable {
     case open, preview, getInfo, selectAll, copy, paste, duplicate, copyPath, reveal, rename, newFolder, newTag, trash, deleteImmediately
     case newTab, closeTab, nextTab, previousTab
     case undo, redo
+    case showIcons, showList, showColumns, showGallery
 
     static let globalCommands: [Self] = [.togglePanel, .openClipboard]
 
@@ -81,8 +82,19 @@ enum PanelCommand: String, CaseIterable {
         }
     }
 
-    var title: String {
+    var displayMode: FileDisplayMode? {
         switch self {
+        case .showIcons: .icons
+        case .showList: .list
+        case .showColumns: .columns
+        case .showGallery: .gallery
+        default: nil
+        }
+    }
+
+    var title: String {
+        if let displayMode { return L10n.text("切換為%@", displayMode.title) }
+        return switch self {
         case .togglePanel: L10n.text("開關檔案面板（全域）")
         case .openClipboard: L10n.text("開關剪貼簿（全域）")
         case .settings: L10n.text("開啟設定")
@@ -115,6 +127,7 @@ enum PanelCommand: String, CaseIterable {
         case .previousTab: L10n.text("上一個分頁")
         case .undo: L10n.text("復原檔案操作")
         case .redo: L10n.text("重做檔案操作")
+        case .showIcons, .showList, .showColumns, .showGallery: ""
         }
     }
 
@@ -152,6 +165,10 @@ enum PanelCommand: String, CaseIterable {
         case .previousTab: KeyShortcut(kVK_Tab, "\t", [.control, .shift])
         case .undo: KeyShortcut(kVK_ANSI_Z, "z", .command)
         case .redo: KeyShortcut(kVK_ANSI_Z, "z", [.command, .shift])
+        case .showIcons: KeyShortcut(kVK_ANSI_1, "1", .command)
+        case .showList: KeyShortcut(kVK_ANSI_2, "2", .command)
+        case .showColumns: KeyShortcut(kVK_ANSI_3, "3", .command)
+        case .showGallery: KeyShortcut(kVK_ANSI_4, "4", .command)
         }
     }
 }

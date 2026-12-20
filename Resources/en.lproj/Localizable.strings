@@ -52,6 +52,7 @@
 "分頁" = "Tabs";
 "切換隱藏項目" = "Toggle Hidden Items";
 "切換面板外觀" = "Change Panel Appearance";
+"切換為%@" = "Switch to %@";
 "列表" = "List";
 "前 30 天" = "Previous 30 Days";
 "前 7 天" = "Previous 7 Days";
@@ -82,6 +83,7 @@
 "圖像" = "Icon View";
 "圖示大小" = "Icon Size";
 "在 Finder 中顯示" = "Show in Finder";
+"在新分頁中開啟" = "Open in New Tab";
 "垃圾桶" = "Trash";
 "清空垃圾桶…" = "Empty Trash…";
 "清空垃圾桶" = "Empty Trash";

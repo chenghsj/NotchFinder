@@ -127,6 +127,7 @@ final class FileBrowser {
     var isUpdatingFiles: Bool { fileHistory.isRunning }
     @ObservationIgnored var onDirectoryChange: (() -> Void)?
     @ObservationIgnored var onPreview: (([FileEntry]) -> Void)?
+    @ObservationIgnored var onOpenInNewTab: ((URL) -> Void)?
     @ObservationIgnored var onConfirmDeletion: ((FileBrowser, TrashRemovalRequest.Selection, [TrashRemovalRequest]) -> Void)?
     private var selectedURLs: Set<URL> = []
     private(set) var selection: Set<URL> {
@@ -579,6 +580,16 @@ final class FileBrowser {
             return
         }
         OpenSelection.open(chosen, in: self)
+    }
+
+    func canOpenInNewTabs(_ items: Set<URL>) -> Bool {
+        let chosen = entries(matching: items)
+        return onOpenInNewTab != nil && !chosen.isEmpty && chosen.allSatisfy(\.isFolder)
+    }
+
+    func openInNewTabs(_ items: Set<URL>) {
+        guard canOpenInNewTabs(items), let open = onOpenInNewTab else { return }
+        entries(matching: items).forEach { open($0.url) }
     }
 
     func showPreview(_ items: Set<URL>) {
