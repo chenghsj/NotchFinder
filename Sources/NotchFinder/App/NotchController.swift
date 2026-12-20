@@ -642,9 +642,14 @@ final class NotchController: NSObject {
 
     private func handleGalleryArrow(_ event: NSEvent) -> Bool {
         guard !tabs.showsClipboard, panel?.preview.isVisible != true, !(panel?.firstResponder is NSSlider),
-              event.modifierFlags.intersection([.command, .control, .shift, .option]).isEmpty,
-              event.keyCode == kVK_LeftArrow || event.keyCode == kVK_RightArrow else { return false }
-        return browser.moveGallerySelection(by: event.keyCode == kVK_LeftArrow ? -1 : 1)
+              event.modifierFlags.intersection([.command, .control, .shift, .option]).isEmpty else { return false }
+        switch Int(event.keyCode) {
+        case kVK_LeftArrow: return browser.moveGallerySelection(by: -1) || browser.moveIconSelection(columns: -1, rows: 0)
+        case kVK_RightArrow: return browser.moveGallerySelection(by: 1) || browser.moveIconSelection(columns: 1, rows: 0)
+        case kVK_UpArrow: return browser.moveIconSelection(columns: 0, rows: -1)
+        case kVK_DownArrow: return browser.moveIconSelection(columns: 0, rows: 1)
+        default: return false
+        }
     }
 
     private func closeOrCancel() {

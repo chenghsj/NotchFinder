@@ -28,23 +28,32 @@ struct FileTiles: View {
         let tileWidth = base.width + (iconSide - base.icon)
         let tileHeight = base.height + (iconSide - base.icon)
         return GeometryReader { viewport in
-            ScrollView {
-                LazyVGrid(columns: [GridItem(.adaptive(minimum: tileWidth), spacing: 8)], spacing: 9) {
-                    ForEach(entries) { entry in
-                        tile(entry, side: iconSide, nameLines: 2)
-                            .frame(maxWidth: .infinity)
-                            .frame(height: tileHeight)
+            // Mirrors how the adaptive grid below fits its columns.
+            let columns = max(1, Int((viewport.size.width - 20 + 8) / (tileWidth + 8)))
+            ScrollViewReader { scroll in
+                ScrollView {
+                    LazyVGrid(columns: [GridItem(.adaptive(minimum: tileWidth), spacing: 8)], spacing: 9) {
+                        ForEach(entries) { entry in
+                            tile(entry, side: iconSide, nameLines: 2)
+                                .frame(maxWidth: .infinity)
+                                .frame(height: tileHeight)
+                                .id(entry.id)
+                        }
+                    }
+                    .padding(10)
+                    .frame(maxWidth: .infinity, minHeight: viewport.size.height, alignment: .top)
+                    .background {
+                        Color.clear
+                            .contentShape(.rect)
+                            .onTapGesture {
+                                browser.selectItems([])
+                                anchor = nil
+                            }
                     }
                 }
-                .padding(10)
-                .frame(maxWidth: .infinity, minHeight: viewport.size.height, alignment: .top)
-                .background {
-                    Color.clear
-                        .contentShape(.rect)
-                        .onTapGesture {
-                            browser.selectItems([])
-                            anchor = nil
-                        }
+                .onChange(of: columns, initial: true) { _, count in browser.iconGridColumns = count }
+                .onChange(of: browser.selectionRevealGeneration) {
+                    if let item = entries.first(where: { browser.selection.contains($0.id) })?.id { scroll.scrollTo(item) }
                 }
             }
         }

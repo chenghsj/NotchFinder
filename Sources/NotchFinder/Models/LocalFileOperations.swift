@@ -44,7 +44,9 @@ enum LocalFileOperations {
                   !resolvedFolder.hasPrefix(resolvedSource == "/" ? "/" : resolvedSource + "/") else {
                 throw Failure(L10n.text("無法將資料夾複製到自己裡面"))
             }
-            return try copyItem(source, into: folder)
+            // Like Finder, pasting next to an item of the same name keeps both.
+            let existing = folder.appendingPathComponent(source.lastPathComponent)
+            return try copyItem(source, into: folder, duplicate: FileManager.default.fileExists(atPath: existing.path))
         }
     }
 

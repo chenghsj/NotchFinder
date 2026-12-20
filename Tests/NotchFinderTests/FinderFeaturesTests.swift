@@ -102,6 +102,61 @@ extension AppKitTests.FinderFeaturesTests {
         #expect(!FileManager.default.fileExists(atPath: nestedFolder.path))
     }
 
+    @Test func pastingBesideAnItemOfTheSameNameKeepsBoth() throws {
+        let fixture = try FeatureTestWorkspace()
+        defer { fixture.cleanUp() }
+        let source = fixture.directory.appending(path: "Note.txt")
+        try Data("original".utf8).write(to: source)
+
+        let copy = try #require(LocalFileOperations.copy([source], into: fixture.directory).first?.item)
+        #expect(copy.lastPathComponent == "Note 2.txt")
+        #expect(try Data(contentsOf: copy) == Data("original".utf8))
+
+        let target = try fixture.createFolder("Target")
+        let existing = target.appending(path: "Note.txt")
+        try Data("keep".utf8).write(to: existing)
+        let second = try #require(LocalFileOperations.copy([source], into: target).first?.item)
+        #expect(second.lastPathComponent == "Note 2.txt")
+        #expect(try Data(contentsOf: existing) == Data("keep".utf8))
+    }
+
+    @Test func leavingAFolderSelectsItAndArrowKeysMoveTheIconSelection() async throws {
+        let fixture = try FeatureTestWorkspace()
+        defer { fixture.cleanUp() }
+        let inner = try fixture.createFolder("B").appending(path: "Inner", directoryHint: .isDirectory)
+        try FileManager.default.createDirectory(at: inner, withIntermediateDirectories: false)
+        for name in ["A", "C", "D", "E"] { _ = try fixture.createFolder(name) }
+        let settings = NotchSettings(defaults: fixture.defaults)
+        let browser = FileBrowser(initialDirectory: inner, settings: settings)
+        browser.setContentActive(true, revalidation: .immediately)
+        try await waitUntil { !browser.isLoading }
+
+        let reveals = browser.selectionRevealGeneration
+        browser.navigate(to: fixture.directory)
+        try await waitUntil { !browser.selection.isEmpty }
+        #expect(browser.selection.map(\.lastPathComponent) == ["B"])
+        #expect(browser.selectionRevealGeneration != reveals)
+        browser.goBack()
+        try await waitUntil { !browser.isLoading }
+        browser.goUp()
+        try await waitUntil { !browser.selection.isEmpty }
+        #expect(browser.selection.map(\.lastPathComponent) == ["Inner"])
+
+        browser.navigate(to: fixture.directory)
+        try await waitUntil { !browser.selection.isEmpty }
+        browser.setDisplayMode(.icons)
+        browser.iconGridColumns = 2
+        func selected() -> [String] { browser.selection.map(\.lastPathComponent) }
+        #expect(browser.moveIconSelection(columns: 0, rows: 1) && selected() == ["D"])
+        #expect(browser.moveIconSelection(columns: 0, rows: 1) && selected() == ["E"])
+        #expect(browser.moveIconSelection(columns: 0, rows: 1) && selected() == ["E"])
+        #expect(browser.moveIconSelection(columns: -1, rows: 0) && selected() == ["D"])
+        #expect(browser.moveIconSelection(columns: 0, rows: -1) && selected() == ["B"])
+        #expect(browser.moveIconSelection(columns: 0, rows: -1) && selected() == ["B"])
+        browser.selectItems([])
+        #expect(browser.moveIconSelection(columns: 1, rows: 0) && selected() == ["A"])
+    }
+
     @Test func sortSelectionResetsTableSortAndFileInfoSkipsSymlinks() async throws {
         let fixture = try FeatureTestWorkspace()
         defer { fixture.cleanUp() }

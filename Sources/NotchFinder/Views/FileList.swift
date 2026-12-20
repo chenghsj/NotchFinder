@@ -177,7 +177,8 @@ struct FileList: View {
         // Reordering thousands of native rows individually can stall the main thread.
         .id(tableID)
         .overlay(NativeFileListLayout(fillsTableWidth: !grouped, state: tableState, tableID: tableID,
-                                      sort: sort, position: position, browser: browser))
+                                      sort: sort, position: position, reveal: browser.selectionRevealGeneration,
+                                      browser: browser))
         .id(filtersLargeFolder)
         .overlay(FileDropRegion(scope: .table, browser: browser))
     }
@@ -270,6 +271,7 @@ private final class FileTableState {
     weak var table: NSTableView?
     var sort: Sort?
     var tableID = 0
+    var revealed = 0
 
     // Growing, expanding or filtering across the threshold must not reset the table.
     func id(for next: Sort, count: Int) -> Int {
@@ -289,6 +291,7 @@ private struct NativeFileListLayout: NSViewRepresentable {
     let tableID: Int
     let sort: FileTableState.Sort
     let position: FileTableState.Position?
+    let reveal: Int
     let browser: FileBrowser
 
     func makeNSView(context: Context) -> Anchor {
@@ -298,6 +301,36 @@ private struct NativeFileListLayout: NSViewRepresentable {
     func updateNSView(_ view: Anchor, context: Context) {
         view.layoutInfo = self
         view.updateListLayout()
+    }
+
+    /// Scrolls to a selection made without the pointer, once the table holds its row.
+    fileprivate func revealSelection(in table: NSTableView) {
+        guard state.revealed != reveal else { return }
+        let selected = browser.selection
+        guard !selected.isEmpty else {
+            state.revealed = reveal
+            return
+        }
+        let listing = browser.listing
+        var row = 0
+        var found: Int?
+        func search(_ entries: [FileEntry]) {
+            for entry in entries {
+                if found == nil, selected.contains(entry.id) { found = row }
+                row += 1
+            }
+        }
+        if let groups = listing.groups {
+            for group in groups {
+                row += 1 // Section header.
+                search(group.entries)
+            }
+        } else {
+            search(listing.entries)
+        }
+        guard let found, row == table.numberOfRows else { return }
+        state.revealed = reveal
+        table.scrollRowToVisible(found)
     }
 
     private func attach(_ table: NSTableView, in scroll: NSScrollView, window: NSWindow) {
@@ -368,6 +401,7 @@ private struct NativeFileListLayout: NSViewRepresentable {
                       let scroll = table.enclosingScrollView else { return }
                 guard let layoutInfo else { return }
                 layoutInfo.attach(table, in: scroll, window: window)
+                layoutInfo.revealSelection(in: table)
                 if needsScrollerUpdate(scroll, table: table) {
                     // Keep the native vertical gutter in place when rows begin overflowing.
                     scroll.autohidesScrollers = false

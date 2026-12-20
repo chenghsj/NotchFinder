@@ -120,6 +120,9 @@ final class FileBrowser {
     private(set) var editGeneration = 0
     private(set) var initialEditSelection: NSRange?
     private(set) var contentsReadGeneration: UInt64 = 0
+    /// Bumped when a selection made without the pointer should be scrolled into view.
+    private(set) var selectionRevealGeneration = 0
+    @ObservationIgnored var iconGridColumns = 1
     var inspectedItems: InfoRequest?
     var isUpdatingFiles: Bool { fileHistory.isRunning }
     @ObservationIgnored var onDirectoryChange: (() -> Void)?
@@ -351,6 +354,30 @@ final class FileBrowser {
         guard !entries.isEmpty else { return false }
         let current = entries.firstIndex { selection.contains($0.id) } ?? 0
         selection = [entries[min(entries.count - 1, max(0, current + offset))].id]
+        return true
+    }
+
+    /// Moves the icon view's selection by one tile, as the arrow keys do in Finder.
+    func moveIconSelection(columns: Int, rows: Int) -> Bool {
+        guard displayMode == .icons else { return false }
+        let entries = listing.entries
+        guard !isFiltering, !entries.isEmpty else { return true }
+        let backward = columns < 0 || rows < 0
+        let selected = backward
+            ? entries.firstIndex { selection.contains($0.id) }
+            : entries.lastIndex { selection.contains($0.id) }
+        var target = backward ? entries.count - 1 : 0
+        if let selected {
+            let width = max(1, iconGridColumns)
+            target = selected + columns + rows * width
+            if target >= entries.count, rows > 0, selected / width < (entries.count - 1) / width {
+                // The last row is short. Land on its final tile.
+                target = entries.count - 1
+            }
+            if !entries.indices.contains(target) { target = selected }
+        }
+        selection = [entries[target].id]
+        selectionRevealGeneration &+= 1
         return true
     }
 
@@ -707,6 +734,15 @@ final class FileBrowser {
         if destination == source && source != .folder(folder) { installedApplicationsFolder = folder }
     }
 
+    /// The item directly inside `folder` that leads to `descendant`.
+    nonisolated static func child(of folder: URL, containing descendant: URL) -> URL? {
+        let parent = canonicalFolderPath(folder)
+        let path = canonicalFolderPath(descendant)
+        let prefix = parent == "/" ? "/" : parent + "/"
+        guard path.hasPrefix(prefix), let name = path.dropFirst(prefix.count).split(separator: "/").first else { return nil }
+        return folder.appendingPathComponent(String(name), isDirectory: true)
+    }
+
     nonisolated static func canonicalSelectionPath(_ url: URL) -> String {
         url.deletingLastPathComponent()
             .resolvingSymlinksInPath()
@@ -816,6 +852,7 @@ final class FileBrowser {
         collect(entries)
         for children in expandedFolders.values where !pendingExtractedSelectionPaths.isEmpty { collect(children) }
         if !matched.isEmpty {
+            selectionRevealGeneration &+= 1
             activeExtractedSelection.formUnion(matched)
             if displayMode == .columns,
                let column = FileListing.Column(folder: activeColumn, browser: self),
@@ -886,6 +923,11 @@ final class FileBrowser {
         if !preservingExtractedSelection {
             pendingExtractedSelectionPaths.removeAll()
             activeExtractedSelection.removeAll()
+            // Like Finder, returning to an enclosing folder selects the folder just left.
+            if case .folder(let from) = destination, case .folder(let to) = target,
+               let child = Self.child(of: to, containing: from) {
+                pendingExtractedSelectionPaths = [Self.canonicalSelectionPath(child)]
+            }
         }
         let wasGrouped = groupsFilesByAddedDate
         if showsRecentItems != (target == .recentItems) { tableSort = nil }
