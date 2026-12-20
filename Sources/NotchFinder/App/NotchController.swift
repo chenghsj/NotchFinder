@@ -90,6 +90,11 @@ final class NotchController: NSObject {
     private var hoverFocusSuppressedOrigin: NSPoint?
     private var idleDragChangeCount: Int?
     var isHoverPollingActive: Bool { hoverTimer != nil }
+    static let activeHoverInterval: TimeInterval = 0.05
+    static let idleHoverInterval: TimeInterval = 0.25
+    private(set) var hoverPollingInterval = NotchController.activeHoverInterval
+    private var lastPolledPointer: NSPoint?
+    private var pointerRestingSince: TimeInterval = 0
     private lazy var clipboardPaste = ClipboardPaste(history: clipboardHistory, desktop: .live, folder: { [weak self] in
         guard let self, browser.isBrowsingFolder else { return nil }
         let browser = browser
@@ -170,15 +175,35 @@ final class NotchController: NSObject {
             hoverTimer = nil
             return
         }
-        guard hoverTimer == nil else { return }
-        // Sample pointer location without installing an event tap or a window over the menu bar.
-        let timer = Timer(timeInterval: 0.05, repeats: true) { [weak self] _ in
-            MainActor.assumeIsolated { self?.updateHover(at: NSEvent.mouseLocation) }
+        if currentDisplay != nil { hoverPollingInterval = Self.activeHoverInterval }
+        if let hoverTimer {
+            guard hoverTimer.timeInterval != hoverPollingInterval else { return }
+            hoverTimer.invalidate()
         }
-        timer.tolerance = 0.01
+        // Sample pointer location without installing an event tap or a window over the menu bar.
+        let timer = Timer(timeInterval: hoverPollingInterval, repeats: true) { [weak self] _ in
+            MainActor.assumeIsolated {
+                self?.pollHover(at: NSEvent.mouseLocation, now: ProcessInfo.processInfo.systemUptime)
+            }
+        }
+        timer.tolerance = hoverPollingInterval / 5
         RunLoop.main.add(timer, forMode: .common)
         RunLoop.main.add(timer, forMode: .eventTracking)
         hoverTimer = timer
+    }
+
+    func pollHover(at pointer: NSPoint, now: TimeInterval) {
+        updateHover(at: pointer)
+        if pointer != lastPolledPointer {
+            lastPolledPointer = pointer
+            pointerRestingSince = now
+        }
+        // A resting pointer cannot reach the notch, so sample it less often until it moves.
+        let idle = currentDisplay == nil && now - pointerRestingSince >= 1
+            && !focusDesktop.isMouseButtonDown()
+            && !displays.contains { $0.trigger?.contains(pointer) == true }
+        hoverPollingInterval = idle ? Self.idleHoverInterval : Self.activeHoverInterval
+        updateHoverTimer()
     }
 
     func showPanel(focus: Bool = false) {

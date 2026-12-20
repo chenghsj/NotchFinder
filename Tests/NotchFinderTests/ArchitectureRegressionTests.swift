@@ -2756,6 +2756,19 @@ extension AppKitTests.ArchitectureRegressionTests {
         NSWorkspace.shared.notificationCenter.post(name: NSWorkspace.screensDidWakeNotification, object: nil)
         #expect(controller.isHoverPollingActive)
 
+        // A resting pointer away from the notch is sampled less often until it moves.
+        let resting = NSPoint(x: -10_000, y: -10_000)
+        controller.pollHover(at: resting, now: 10)
+        #expect(controller.hoverPollingInterval == NotchController.activeHoverInterval)
+        controller.pollHover(at: resting, now: 11)
+        #expect(controller.hoverPollingInterval == NotchController.idleHoverInterval && controller.isHoverPollingActive)
+        controller.pollHover(at: NSPoint(x: -10_000, y: -9_999), now: 11.25)
+        #expect(controller.hoverPollingInterval == NotchController.activeHoverInterval)
+        controller.pollHover(at: NSPoint(x: -10_000, y: -9_999), now: 13)
+        controller.showPanel()
+        #expect(controller.hoverPollingInterval == NotchController.activeHoverInterval)
+        controller.prepareToShowPreferences()
+
         let notchedFrame = NSRect(x: 0, y: 0, width: 1512, height: 982)
         let notch = try #require(NotchGeometry(
             frame: notchedFrame, topInset: 32,
