@@ -197,6 +197,39 @@ extension AppKitTests.FinderFeaturesTests {
         #expect(PanelCommand.open.displayMode == nil)
     }
 
+    @Test func movingClipboardItemsHereRelocatesThemAndSupportsUndo() async throws {
+        let fixture = try FeatureTestWorkspace()
+        defer { fixture.cleanUp() }
+        let origin = try fixture.createFolder("Origin")
+        let target = try fixture.createFolder("Target")
+        let note = origin.appending(path: "Note.txt")
+        let blocked = origin.appending(path: "Blocked.txt")
+        try Data("note".utf8).write(to: note)
+        try Data("blocked".utf8).write(to: blocked)
+        try Data("keep".utf8).write(to: target.appending(path: "Blocked.txt"))
+
+        #expect(try LocalFileOperations.move([note], into: origin).isEmpty)
+        #expect(throws: LocalFileOperations.Failure.self) { try LocalFileOperations.move([origin], into: origin) }
+        #expect(throws: LocalFileOperations.Failure.self) { try LocalFileOperations.move([blocked], into: target) }
+        #expect(try Data(contentsOf: target.appending(path: "Blocked.txt")) == Data("keep".utf8))
+        #expect(FileManager.default.fileExists(atPath: blocked.path))
+
+        let browser = FileBrowser(initialDirectory: target, settings: NotchSettings(defaults: fixture.defaults))
+        browser.moveItemsHere([note])
+        try await waitUntil { !browser.isUpdatingFiles }
+        #expect(!FileManager.default.fileExists(atPath: note.path))
+        #expect(try Data(contentsOf: target.appending(path: "Note.txt")) == Data("note".utf8))
+        browser.replayFileOperation(.undo)
+        try await waitUntil { !browser.isUpdatingFiles }
+        #expect(try Data(contentsOf: note) == Data("note".utf8))
+        #expect(!FileManager.default.fileExists(atPath: target.appending(path: "Note.txt").path))
+
+        let event = try #require(NSEvent.keyEvent(with: .keyDown, location: .zero, modifierFlags: [.command, .option],
+                                                  timestamp: 0, windowNumber: 0, context: nil, characters: "v",
+                                                  charactersIgnoringModifiers: "v", isARepeat: false, keyCode: 9))
+        #expect(PanelShortcuts(defaults: fixture.defaults).command(for: event) == .moveHere)
+    }
+
     @Test func sortSelectionResetsTableSortAndFileInfoSkipsSymlinks() async throws {
         let fixture = try FeatureTestWorkspace()
         defer { fixture.cleanUp() }

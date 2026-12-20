@@ -208,6 +208,14 @@ extension FileBrowser {
         updateFiles { try LocalFileOperations.copy(sources, into: folder) }
     }
 
+    func moveItemsHere(_ sources: [URL]? = nil) {
+        guard canPasteItems else { return }
+        let sources = sources ?? ClipboardContents.fileURLs(from: .general)
+        guard !sources.isEmpty else { showOperationMessage(L10n.text("剪貼簿裡沒有檔案")); return }
+        let folder = directory
+        updateFiles { try LocalFileOperations.move(sources, into: folder) }
+    }
+
     enum DropDestination: Equatable, Sendable {
         case folder(URL)
         case trash

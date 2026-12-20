@@ -656,6 +656,7 @@ final class NotchController: NSObject {
         case .previousTab: tabs.cycle(forward: false)
         case .undo: browser.replayFileOperation(.undo)
         case .redo: browser.replayFileOperation(.redo)
+        case .moveHere: browser.moveItemsHere()
         case .showIcons, .showList, .showColumns, .showGallery:
             if let mode = command.displayMode { browser.setDisplayMode(mode) }
         }

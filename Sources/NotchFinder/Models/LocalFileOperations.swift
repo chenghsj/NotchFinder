@@ -50,8 +50,18 @@ enum LocalFileOperations {
         }
     }
 
+    /// Moves items into `folder`, across volumes too, as Finder's Move Item Here does.
+    static func move(_ items: [URL], into folder: URL) throws -> [FileReversal] {
+        try place(items, into: folder, copies: false, movesAcrossVolumes: true, verb: L10n.text("移動"))
+    }
+
     @discardableResult
     static func drop(_ items: [URL], into folder: URL, copies: Bool) throws -> [FileReversal] {
+        try place(items, into: folder, copies: copies, movesAcrossVolumes: false, verb: L10n.text("放入資料夾"))
+    }
+
+    private static func place(_ items: [URL], into folder: URL, copies: Bool, movesAcrossVolumes: Bool,
+                              verb: String) throws -> [FileReversal] {
         let folder = folder.resolvingSymlinksInPath().standardizedFileURL
         let folderValues = try folder.resourceValues(forKeys: [.fileResourceIdentifierKey, .volumeURLKey])
         var ancestorIdentifiers: [any NSObjectProtocol] = []
@@ -64,7 +74,7 @@ enum LocalFileOperations {
             ancestor.deleteLastPathComponent()
         }
 
-        return try perform(topLevelSources(items), verb: L10n.text("放入資料夾")) { source in
+        return try perform(topLevelSources(items), verb: verb) { source in
             let parent = source.deletingLastPathComponent().resolvingSymlinksInPath().standardizedFileURL
             let parentValues = try parent.resourceValues(forKeys: [.fileResourceIdentifierKey, .volumeURLKey])
             let sameParent = parent.path == folder.path ||
@@ -82,7 +92,7 @@ enum LocalFileOperations {
             if sameParent {
                 return copies ? try copyItem(source, into: folder, duplicate: true) : nil
             }
-            if !copies, let volume = folderValues.volume, volume == parentValues.volume {
+            if !copies, movesAcrossVolumes || (folderValues.volume != nil && folderValues.volume == parentValues.volume) {
                 let destination = folder.appendingPathComponent(source.lastPathComponent, isDirectory: source.hasDirectoryPath)
                 return try .move(source, to: destination)
             }

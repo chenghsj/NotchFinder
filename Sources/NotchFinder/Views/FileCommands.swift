@@ -55,6 +55,8 @@ struct FileCommands: View {
         if !browser.showsTrash {
             Button(L10n.text("貼上項目")) { browser.pasteItems(cleanupInstaller: cleanupInstaller) }
                 .disabled(!browser.canPasteItems)
+            Button(L10n.text("將項目移到這裡")) { browser.moveItemsHere() }
+                .disabled(!browser.canPasteItems)
             Button(L10n.text("新增資料夾")) { browser.beginEditing(.createFolder) }
                 .disabled(browser.isUpdatingFiles || !browser.isBrowsingFolder)
         }

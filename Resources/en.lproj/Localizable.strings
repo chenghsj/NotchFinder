@@ -183,6 +183,7 @@
 "無法將資料夾複製到自己裡面" = "A folder can’t be copied into itself";
 "無法將資料夾放入自己或其子資料夾" = "A folder can’t be placed inside itself or one of its subfolders";
 "放入資料夾" = "Place in Folder";
+"移動" = "Move";
 "無法展開「%@」：%@" = "Couldn’t expand “%@”: %@";
 "無法確認安裝映像檔對應的磁碟裝置" = "Couldn’t identify the disk device for the installer image";
 "無法確認安裝磁碟已退出或映像檔仍是同一個檔案" = "Couldn’t verify the disk was ejected and the disk image is unchanged";
@@ -236,6 +237,7 @@
 "請選擇有效的 macOS 應用程式" = "Choose a valid macOS application";
 "貼上" = "Paste";
 "貼上項目" = "Paste Items";
+"將項目移到這裡" = "Move Items Here";
 "貼到 %@" = "Paste to %@";
 "貼到目前資料夾" = "Paste into Current Folder";
 "貼到資料夾" = "Paste into Folder";

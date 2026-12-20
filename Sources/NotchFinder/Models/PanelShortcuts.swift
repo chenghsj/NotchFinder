@@ -70,6 +70,7 @@ enum PanelCommand: String, CaseIterable {
     case newTab, closeTab, nextTab, previousTab
     case undo, redo
     case showIcons, showList, showColumns, showGallery
+    case moveHere
 
     static let globalCommands: [Self] = [.togglePanel, .openClipboard]
 
@@ -128,6 +129,7 @@ enum PanelCommand: String, CaseIterable {
         case .undo: L10n.text("復原檔案操作")
         case .redo: L10n.text("重做檔案操作")
         case .showIcons, .showList, .showColumns, .showGallery: ""
+        case .moveHere: L10n.text("將項目移到這裡")
         }
     }
 
@@ -169,6 +171,7 @@ enum PanelCommand: String, CaseIterable {
         case .showList: KeyShortcut(kVK_ANSI_2, "2", .command)
         case .showColumns: KeyShortcut(kVK_ANSI_3, "3", .command)
         case .showGallery: KeyShortcut(kVK_ANSI_4, "4", .command)
+        case .moveHere: KeyShortcut(kVK_ANSI_V, "v", [.command, .option])
         }
     }
 }
