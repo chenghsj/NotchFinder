@@ -90,6 +90,7 @@ final class NotchController: NSObject {
     private var hoverFocusSuppressedOrigin: NSPoint?
     private var idleDragChangeCount: Int?
     var isHoverPollingActive: Bool { hoverTimer != nil }
+    var isPanelVisible: Bool { currentDisplay != nil }
     static let activeHoverInterval: TimeInterval = 0.05
     static let idleHoverInterval: TimeInterval = 0.25
     private(set) var hoverPollingInterval = NotchController.activeHoverInterval
@@ -206,14 +207,16 @@ final class NotchController: NSObject {
         updateHoverTimer()
     }
 
-    func showPanel(focus: Bool = false) {
+    func showPanel(focus: Bool = false, takesKeyboard: Bool = true) {
         let pointer = NSEvent.mouseLocation
         if let display = displays.first(where: { $0.screen.frame.contains(pointer) }) ?? displays.first {
             if focus { recordExplicitFocus() }
-            present(on: display, manually: true, bringToFront: focus)
+            present(on: display, manually: true, bringToFront: focus, takesKeyboard: takesKeyboard)
             if focus { panel?.focusForInteraction() }
         }
     }
+
+    func hidePanel() { dismiss() }
 
     func togglePanel() {
         if currentDisplay == nil {
@@ -455,7 +458,7 @@ final class NotchController: NSObject {
         target.activate()
     }
 
-    private func present(on display: Display, manually: Bool, bringToFront: Bool = false) {
+    private func present(on display: Display, manually: Bool, bringToFront: Bool = false, takesKeyboard: Bool = true) {
         let panel = panel ?? makePanel()
         self.panel = panel
         let opening = currentDisplay == nil
@@ -477,7 +480,7 @@ final class NotchController: NSObject {
             orderPanel(panel, behind: foregroundPreferencesWindow)
         } else {
             panel.orderFrontRegardless()
-            if opening && (manually || !focusDesktop.isMouseButtonDown()) { panel.makeKey() }
+            if opening && takesKeyboard && (manually || !focusDesktop.isMouseButtonDown()) { panel.makeKey() }
         }
         panel.startHistoryEventMonitor()
         if opening || frameChanged || !wasVisible {

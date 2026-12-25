@@ -764,14 +764,32 @@ final class FileBrowser {
 
     func revealAfterExtraction(from source: Destination, items: [URL]) {
         guard !items.isEmpty, destination == source else { return }
-        pendingExtractedSelectionPaths = Set(items.map(Self.canonicalSelectionPath))
-        activeExtractedSelection = []
+        setPendingSelection(items)
         if !isBrowsingFolder, let first = items.first {
             let folder = Self.canonicalFolderURL(first.deletingLastPathComponent())
             if source != .folder(folder) {
                 extractedItemsFolder = folder
             }
         }
+    }
+
+    /// Browses to `folder` if needed and selects `items` once its contents are read.
+    func reveal(_ items: [URL], in folder: URL) {
+        search.hide()
+        let target = Destination.folder(Self.canonicalFolderURL(folder))
+        if destination == target {
+            selectItems([])
+            setPendingSelection(items)
+            reload()
+        } else {
+            setPendingSelection(items)
+            navigate(to: target, preservingExtractedSelection: true)
+        }
+    }
+
+    private func setPendingSelection(_ items: [URL]) {
+        pendingExtractedSelectionPaths = Set(items.map(Self.canonicalSelectionPath))
+        activeExtractedSelection = []
     }
 
     private func visitPendingDestinationFolder() -> Bool {

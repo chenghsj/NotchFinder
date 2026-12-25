@@ -128,6 +128,7 @@ final class NotchSettings {
     @ObservationIgnored var installerCleanupDidChange: (() -> Void)?
     @ObservationIgnored var hoverPreferencesDidChange: (() -> Void)?
     @ObservationIgnored var showsHiddenItemsDidChange: ((Bool) -> Void)?
+    @ObservationIgnored var agentAccessDidChange: (() -> Void)?
 
     private(set) var appearance: PanelAppearance {
         didSet {
@@ -169,6 +170,19 @@ final class NotchSettings {
         checksForUpdates && automaticallyUpdates
     }
     var updateReadyToInstall = false
+    var allowsAgentAccess: Bool {
+        didSet {
+            guard allowsAgentAccess != oldValue else { return }
+            defaults.set(allowsAgentAccess, forKey: "allowsAgentAccess")
+            // Changing the setting in the running app is the user's own choice.
+            isAgentAccessConfirmed = allowsAgentAccess
+            agentAccessDidChange?()
+        }
+    }
+    /// Whether the user allowed agent control since launch. A value loaded from preferences does not count.
+    @ObservationIgnored private(set) var isAgentAccessConfirmed = false
+    func confirmAgentAccess() { isAgentAccessConfirmed = allowsAgentAccess }
+    var agentAccessError: String?
     var hoverEnabled: Bool {
         didSet {
             guard hoverEnabled != oldValue else { return }
@@ -259,6 +273,7 @@ final class NotchSettings {
         checksForUpdates = defaults.object(forKey: "checksForUpdates") as? Bool ?? true
         automaticallyUpdates = defaults.object(forKey: "automaticallyUpdates") as? Bool
             ?? (defaults.bool(forKey: "automaticallyDownloadsUpdates") && defaults.bool(forKey: "automaticallyInstallsUpdates"))
+        allowsAgentAccess = defaults.bool(forKey: "allowsAgentAccess")
         hoverEnabled = defaults.object(forKey: "hoverEnabled") as? Bool ?? true
         showsHiddenItems = defaults.bool(forKey: "showsHiddenItems")
         hoverDelay = Self.delay(defaults.object(forKey: "hoverDelay"), fallback: 0.15)

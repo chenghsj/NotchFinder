@@ -245,6 +245,26 @@ struct PreferencesView: View {
                 }
             }
 
+            Section(L10n.text("Agent 控制")) {
+                Toggle(L10n.text("允許 Agent 控制"), isOn: $settings.allowsAgentAccess)
+                Text(L10n.text("以你的帳號執行的程式可透過指令瀏覽、開啟、搬移檔案，或將檔案移到垃圾桶，範圍包含已授權給 Notch Finder 的資料夾。永久刪除與剪貼簿內容不開放。"))
+                    .font(.caption)
+                    .foregroundStyle(.secondary)
+                Text(L10n.text("每次重新開啟 Notch Finder 後，第一次收到指令時會再次詢問。"))
+                    .font(.caption)
+                    .foregroundStyle(.secondary)
+                if settings.allowsAgentAccess, let executable = Bundle.main.executablePath {
+                    LabeledContent(L10n.text("指令說明")) {
+                        Text(verbatim: "\"\(executable)\" agent help")
+                            .font(.system(.callout, design: .monospaced))
+                            .textSelection(.enabled)
+                    }
+                }
+                if let error = settings.agentAccessError {
+                    Text(error).font(.callout).foregroundStyle(.red)
+                }
+            }
+
             Section {
                 Button(L10n.text("結束 Notch Finder")) {
                     NSApplication.shared.terminate(nil)

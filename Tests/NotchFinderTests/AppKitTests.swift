@@ -5,6 +5,7 @@ import Testing
 // loop or change shared window state while a test is suspended.
 @Suite(.serialized)
 enum AppKitTests {
+    @MainActor struct AgentTests {}
     @MainActor struct ArchitectureRegressionTests {}
     @MainActor struct ArchiveExtractionTests {}
     @MainActor struct ClipboardHistoryStoreTests {}

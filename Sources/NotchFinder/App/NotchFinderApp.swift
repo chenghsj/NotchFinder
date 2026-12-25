@@ -8,6 +8,9 @@ enum NotchFinderApp {
             AppUninstaller.finishAfterQuit()
             return
         }
+        if CommandLine.arguments.dropFirst().first == AgentCLI.argument {
+            exit(AgentCLI.run(Array(CommandLine.arguments.dropFirst(2))))
+        }
         let app = NSApplication.shared
         let delegate = AppDelegate()
         app.setActivationPolicy(.accessory)
@@ -35,6 +38,8 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuItemValidation {
     private let installedBundle = try? AppUninstaller.bundleIdentity(at: Bundle.main.bundleURL)
     private var pendingUninstall: AppUninstaller.Session?
     private var globalHotKeys: PanelGlobalHotKeys?
+    private var agentServer: AgentServer?
+    private lazy var agentConsent = AgentConsent(settings: settings)
     private var settingsMenuItems: [NSMenuItem] = []
     private var localizedMenuItems: [(item: NSMenuItem, key: String)] = []
     private var statusItem: NSStatusItem?
@@ -113,6 +118,29 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuItemValidation {
 
         settings.updatePreferencesDidChange = { [weak self] in self?.updates.restart() }
         updates.restart()
+
+        settings.agentAccessDidChange = { [weak self] in self?.updateAgentServer() }
+        updateAgentServer()
+    }
+
+    private func updateAgentServer() {
+        agentServer?.stop()
+        agentServer = nil
+        settings.agentAccessError = nil
+        guard settings.allowsAgentAccess else { return }
+        let commands = AgentCommands(controller: controller, settings: settings)
+        do {
+            let server = AgentServer(url: try AgentSocket.defaultURL()) { [agentConsent] request in
+                guard await agentConsent.isGranted() else {
+                    return AgentResponse.failure("The user did not allow agent control. Do not retry unless they ask you to").encoded()
+                }
+                return await commands.respond(to: request)
+            }
+            try server.start()
+            agentServer = server
+        } catch {
+            settings.agentAccessError = error.localizedDescription
+        }
     }
 
     func applicationShouldHandleReopen(_ sender: NSApplication, hasVisibleWindows flag: Bool) -> Bool {
@@ -146,6 +174,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuItemValidation {
 
     func applicationWillTerminate(_ notification: Notification) {
         guard pendingStartupWindow == nil else { return }
+        agentServer?.stop()
         updates.stop()
         controller.stop()
         controller.clipboardHistory.finishSaving()

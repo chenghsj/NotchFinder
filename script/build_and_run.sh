@@ -239,6 +239,8 @@ run_test_app() {
   fi
 
   TEST_LAUNCH_ATTEMPTED=true
+  # Checks can drive the isolated copy with "$NOTCH_FINDER_TEST_APP_BUNDLE/Contents/MacOS/NotchFinder" agent.
+  /usr/bin/defaults write "$BUNDLE_ID" allowsAgentAccess -bool true
   /usr/bin/open "${open_args[@]}"
   NOTCH_FINDER_TEST_APP_PID="$(test_app pid)"
 

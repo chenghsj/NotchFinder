@@ -380,3 +380,12 @@
 "從側邊欄隱藏" = "Hide from Sidebar";
 "新增" = "Add";
 "Spotlight 無法完成標籤搜尋：%@" = "Spotlight could not finish searching for tagged files: %@";
+"Agent 控制" = "Agent Control";
+"允許 Agent 控制" = "Allow Agent Control";
+"以你的帳號執行的程式可透過指令瀏覽、開啟、搬移檔案，或將檔案移到垃圾桶，範圍包含已授權給 Notch Finder 的資料夾。永久刪除與剪貼簿內容不開放。" = "Programs running under your account can use commands to browse, open, and move files or put them in the Trash, including in folders Notch Finder has permission to access. Permanent deletion and clipboard contents are not available.";
+"指令說明" = "Command Help";
+"要允許 Agent 控制 Notch Finder 嗎？" = "Allow agents to control Notch Finder?";
+"有程式要求透過指令瀏覽、開啟及搬移檔案。允許後，在結束 Notch Finder 前都有效。若不允許，會關閉「允許 Agent 控制」。" = "A program is asking to browse, open, and move files using commands. If you allow it, access lasts until you quit Notch Finder. If you don’t, Allow Agent Control is turned off.";
+"允許" = "Allow";
+"不允許" = "Don’t Allow";
+"每次重新開啟 Notch Finder 後，第一次收到指令時會再次詢問。" = "Notch Finder asks again when it receives the first command after each launch.";
