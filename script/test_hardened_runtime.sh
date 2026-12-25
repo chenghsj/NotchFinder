@@ -18,6 +18,10 @@ while IFS= read -r -d '' code; do
   [[ "$(/usr/bin/codesign -dv "$code" 2>&1)" =~ flags=0x[0-9a-f]+\([^\)]*runtime ]] || fail "Hardened Runtime is off: $code"
 done < <(printf '%s\0' "$APP"; find "$APP/Contents/Frameworks/Sparkle.framework/Versions/Current/" \
   \( -name Autoupdate -o -name '*.app' -o -name '*.xpc' \) -prune -print0)
+if /usr/bin/codesign -d --entitlements - --xml "$APP" 2>/dev/null |
+  /usr/bin/grep -aqE 'allow-dyld-environment-variables|get-task-allow'; then
+  fail 'The app is signed with an entitlement that lets other programs inject code.'
+fi
 
 cat > "$STAGE/inject.c" <<'C'
 #include <fcntl.h>
@@ -32,6 +36,15 @@ export INJECTED_MARKER="$STAGE/marker"
 DYLD_INSERT_LIBRARIES="$STAGE/inject.dylib" "$STAGE/control"
 [[ -e "$INJECTED_MARKER" ]] || fail 'The injection check did not work against an unprotected program.'
 rm "$INJECTED_MARKER"
+
+# macOS does not enforce this everywhere, such as on CI runners without System Integrity Protection.
+/usr/bin/codesign --force --sign - --options runtime "$STAGE/control" 2>/dev/null
+DYLD_INSERT_LIBRARIES="$STAGE/inject.dylib" "$STAGE/control"
+if [[ -e "$INJECTED_MARKER" ]]; then
+  "$BINARY" agent help >/dev/null || fail 'The app could not start.'
+  printf 'Hardened Runtime is on. Injection was not tested because this Mac does not enforce it. %s\n' "$(/usr/bin/csrutil status)"
+  exit 0
+fi
 
 # Printing help also proves that the app can load Sparkle.
 DYLD_INSERT_LIBRARIES="$STAGE/inject.dylib" "$BINARY" agent help >/dev/null || fail 'The app could not start.'

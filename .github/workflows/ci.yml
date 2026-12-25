@@ -41,5 +41,5 @@ jobs:
           NOTCH_FINDER_SIGNING_IDENTITY: '-'
         run: ./script/build_and_run.sh --build
 
-      - name: Check that the app refuses injected code
+      - name: Check that the app uses Hardened Runtime
         run: ./script/test_hardened_runtime.sh dist/NotchFinder.app
