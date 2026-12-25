@@ -159,6 +159,8 @@ swift test
 
 The build script uses the Apple Development identity in your keychain if there is exactly one available. It otherwise signs the bundle ad hoc. Set `NOTCH_FINDER_SIGNING_IDENTITY` to use a specific identity across rebuilds.
 
+Builds use Hardened Runtime, so other programs cannot inject code and use the file permissions that you gave Notch Finder. Run `./script/test_hardened_runtime.sh dist/NotchFinder.app` to check a build. Ad hoc builds turn off library validation because they could not load Sparkle otherwise. `--debug` builds let debuggers attach, so do not distribute them.
+
 For interactive UI testing, run `./script/build_and_run.sh --test` and press Enter in the terminal when finished. Add `--settings` to start in Settings. For automated checks, pass the check command after `--`. It receives `NOTCH_FINDER_TEST_APP_PID` and `NOTCH_FINDER_TEST_APP_BUNDLE` in its environment. The test copy quits when the check command exits or the session is interrupted. Agent control is on in test copies and does not ask first, so checks can drive the app with `"$NOTCH_FINDER_TEST_APP_BUNDLE/Contents/MacOS/NotchFinder" agent`.
 
 Run `./script/build_and_run.sh --verify` to check that a test copy launches and then close it automatically.
