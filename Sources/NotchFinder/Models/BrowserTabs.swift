@@ -14,6 +14,7 @@ final class BrowserTabs {
     @ObservationIgnored private let contentSource: BrowserContentRefresh.Source
     @ObservationIgnored private let fileHistory: FileOperationHistory
     let clipboardHistory: ClipboardHistory
+    let shelf: FileShelf
     @ObservationIgnored private var pendingOperationMessage: String?
     @ObservationIgnored private var isPanelVisible = false
     private(set) var items: [Tab]
@@ -35,9 +36,11 @@ final class BrowserTabs {
                                            contentSource: contentSource, fileHistory: fileHistory))
         items = [tab]
         active = tab
+        shelf = FileShelf(defaults: defaults, trashDirectory: tab.browser.sidebar.trashDirectory)
         trackLocation(of: tab.browser)
         fileHistory.deliver = { [weak self] result in
             guard let self else { return }
+            shelf.fileOperationDidFinish(message: result.message)
             if isPanelVisible && !showsClipboard {
                 active.browser.receive(result)
             } else {
@@ -59,9 +62,11 @@ final class BrowserTabs {
         isPanelVisible = visible
         updateActiveContent(revalidation: .immediately)
         if visible {
+            shelf.refresh()
             if showsClipboard { clipboardHistory.sample() }
             rememberLocation()
         } else {
+            shelf.panelDidHide()
             active.browser.cancelEditing()
             active.browser.dismissInfo()
         }
@@ -190,6 +195,7 @@ final class BrowserTabs {
 
     private func trackLocation(of browser: FileBrowser) {
         browser.onOpenInNewTab = { [weak self] in self?.addTab(at: $0) }
+        browser.onAddToShelf = { [weak self] in self?.shelf.add($0) }
         browser.onDirectoryChange = { [weak self, weak browser] in
             guard let self, self.active.browser === browser else { return }
             self.rememberLocation()

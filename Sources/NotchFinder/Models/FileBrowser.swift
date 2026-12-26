@@ -128,6 +128,7 @@ final class FileBrowser {
     @ObservationIgnored var onDirectoryChange: (() -> Void)?
     @ObservationIgnored var onPreview: (([FileEntry]) -> Void)?
     @ObservationIgnored var onOpenInNewTab: ((URL) -> Void)?
+    @ObservationIgnored var onAddToShelf: (([URL]) -> Void)?
     @ObservationIgnored var onConfirmDeletion: ((FileBrowser, TrashRemovalRequest.Selection, [TrashRemovalRequest]) -> Void)?
     private var selectedURLs: Set<URL> = []
     private(set) var selection: Set<URL> {
@@ -592,6 +593,11 @@ final class FileBrowser {
         entries(matching: items).forEach { open($0.url) }
     }
 
+    func addToShelf(_ items: Set<URL>) {
+        let chosen = urls(for: items)
+        if !showsTrash, !chosen.isEmpty { onAddToShelf?(chosen) }
+    }
+
     func showPreview(_ items: Set<URL>) {
         let entries = entries(matching: items)
         if !entries.isEmpty { onPreview?(entries) }
@@ -997,62 +1003,73 @@ final class FileBrowser {
         }
     }
 
+    private nonisolated static let entryKeys: Set<URLResourceKey> = [
+        .isDirectoryKey, .isPackageKey, .isRegularFileKey, .isSymbolicLinkKey, .isAliasFileKey, .hasHiddenExtensionKey,
+        .fileSizeKey, .contentModificationDateKey, .addedToDirectoryDateKey, .tagNamesKey
+    ]
+
     private nonisolated static func read(_ folder: URL, includeHidden: Bool) throws -> [FileEntry] {
-        let keys: Set<URLResourceKey> = [.isDirectoryKey, .isPackageKey, .isRegularFileKey, .isSymbolicLinkKey,
-                                        .isAliasFileKey, .hasHiddenExtensionKey, .fileSizeKey,
-                                        .contentModificationDateKey, .addedToDirectoryDateKey, .tagNamesKey]
         let urls = try FileManager.default.contentsOfDirectory(
-            at: folder, includingPropertiesForKeys: Array(keys), options: includeHidden ? [] : [.skipsHiddenFiles]
+            at: folder, includingPropertiesForKeys: Array(entryKeys), options: includeHidden ? [] : [.skipsHiddenFiles]
         )
         var fileKinds: [String: FileEntry.FileKind] = [:]
         let files = try urls.map { url in
             try Task.checkCancellation()
-            let values = try? url.resourceValues(forKeys: keys)
-            let target: URLResourceValues?
-            if values?.isSymbolicLink == true {
-                target = try? url.resolvingSymlinksInPath().resourceValues(forKeys: [.isDirectoryKey, .isPackageKey])
-            } else {
-                target = values
-            }
-            let isFolder = target?.isDirectory == true && target?.isPackage != true
-            let fileExtension = url.pathExtension.lowercased()
-            let kind: FileEntry.FileKind
-            if isFolder {
-                kind = .folder
-            } else if let cached = fileKinds[fileExtension] {
-                kind = cached
-            } else {
-                let description = fileExtension.isEmpty ? nil : UTType(filenameExtension: fileExtension)?.localizedDescription
-                kind = description.map(FileEntry.FileKind.systemDescription) ?? .file
-                fileKinds[fileExtension] = kind
-            }
-            let filename = url.lastPathComponent
-            // Ordinary files with visible extensions already have their display name.
-            let name: String
-            if values?.isRegularFile == true, values?.isPackage == false, values?.isSymbolicLink == false,
-               values?.isAliasFile == false, values?.hasHiddenExtension == false,
-               filename.rangeOfCharacter(from: .controlCharacters) == nil {
-                name = filename
-            } else {
-                name = (try? url.resourceValues(forKeys: [.localizedNameKey]).localizedName) ?? filename
-            }
-            let tagNames = values?.tagNames ?? []
-            let fileTags = tagNames.isEmpty ? [] : FinderTags.readFileTags(at: url, knownNames: tagNames)
-            return FileEntry(
-                url: url,
-                name: name,
-                isFolder: isFolder,
-                isSymbolicLink: values?.isSymbolicLink == true,
-                fileKind: kind,
-                fileSize: isFolder ? -1 : Int64(values?.fileSize ?? -1),
-                modified: values?.contentModificationDate ?? .distantPast,
-                added: values?.addedToDirectoryDate ?? .distantPast,
-                tags: fileTags
-            )
+            return readEntry(at: url, fileKinds: &fileKinds)
         }
         return files.sorted { first, second in
             if first.isFolder != second.isFolder { return first.isFolder }
             return first.name.localizedStandardCompare(second.name) == .orderedAscending
         }
+    }
+
+    nonisolated static func readEntry(at url: URL) -> FileEntry {
+        var fileKinds: [String: FileEntry.FileKind] = [:]
+        return readEntry(at: url, fileKinds: &fileKinds)
+    }
+
+    private nonisolated static func readEntry(at url: URL, fileKinds: inout [String: FileEntry.FileKind]) -> FileEntry {
+        let values = try? url.resourceValues(forKeys: entryKeys)
+        let target: URLResourceValues?
+        if values?.isSymbolicLink == true {
+            target = try? url.resolvingSymlinksInPath().resourceValues(forKeys: [.isDirectoryKey, .isPackageKey])
+        } else {
+            target = values
+        }
+        let isFolder = target?.isDirectory == true && target?.isPackage != true
+        let fileExtension = url.pathExtension.lowercased()
+        let kind: FileEntry.FileKind
+        if isFolder {
+            kind = .folder
+        } else if let cached = fileKinds[fileExtension] {
+            kind = cached
+        } else {
+            let description = fileExtension.isEmpty ? nil : UTType(filenameExtension: fileExtension)?.localizedDescription
+            kind = description.map(FileEntry.FileKind.systemDescription) ?? .file
+            fileKinds[fileExtension] = kind
+        }
+        let filename = url.lastPathComponent
+        // Ordinary files with visible extensions already have their display name.
+        let name: String
+        if values?.isRegularFile == true, values?.isPackage == false, values?.isSymbolicLink == false,
+           values?.isAliasFile == false, values?.hasHiddenExtension == false,
+           filename.rangeOfCharacter(from: .controlCharacters) == nil {
+            name = filename
+        } else {
+            name = (try? url.resourceValues(forKeys: [.localizedNameKey]).localizedName) ?? filename
+        }
+        let tagNames = values?.tagNames ?? []
+        let fileTags = tagNames.isEmpty ? [] : FinderTags.readFileTags(at: url, knownNames: tagNames)
+        return FileEntry(
+            url: url,
+            name: name,
+            isFolder: isFolder,
+            isSymbolicLink: values?.isSymbolicLink == true,
+            fileKind: kind,
+            fileSize: isFolder ? -1 : Int64(values?.fileSize ?? -1),
+            modified: values?.contentModificationDate ?? .distantPast,
+            added: values?.addedToDirectoryDate ?? .distantPast,
+            tags: fileTags
+        )
     }
 }

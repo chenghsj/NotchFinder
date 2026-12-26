@@ -74,6 +74,7 @@ struct BrowserPanel: View {
     let clipboardPaste: ClipboardPaste
     var resizeHandle: PanelResizeHandle
     var onFileDragEnded: () -> Void
+    var onShelfDragMoved: (NSPoint) -> Void = { _ in }
     @Environment(\.colorScheme) private var colorScheme
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
     @State private var sidebarDragStart: Double?
@@ -102,7 +103,7 @@ struct BrowserPanel: View {
     }
     private var browserMinimumWidth: Double {
         // Reserve space for the controls and the folder title before moving the view modes into the menu.
-        max(334, Double(8 * toolbarButtonSide + 4 * toolbarGroupInset + 76))
+        max(371, Double(9 * toolbarButtonSide + 4 * toolbarGroupInset + 85))
     }
 
     var body: some View {
@@ -169,16 +170,25 @@ struct BrowserPanel: View {
         let clipboard = tabs.showsClipboard ? clipboardHistory.timeline : nil
         return VStack(spacing: 0) {
             VStack(spacing: 0) {
-                if let clipboard {
-                    clipboardToolbar(current: clipboard.current)
-                } else {
-                    toolbar
+                VStack(spacing: 0) {
+                    if let clipboard {
+                        clipboardToolbar(current: clipboard.current)
+                    } else {
+                        toolbar
+                    }
+                    if tabs.items.count > 1 {
+                        tabBar
+                    }
                 }
-                if tabs.items.count > 1 {
-                    tabBar
+                .background(preset.contentColor)
+                if tabs.shelf.isVisible {
+                    Divider()
+                    ShelfStrip(shelf: tabs.shelf, tabs: tabs, settings: settings,
+                               onFileDragMoved: onShelfDragMoved, onFileDragEnded: onFileDragEnded)
+                    if clipboard == nil && browser.editing == nil { Divider() }
                 }
             }
-            .background(preset.contentColor)
+            .overlay { ShelfDropRegion(shelf: tabs.shelf) }
             if let clipboard {
                 Divider()
                 ClipboardContentsView(rows: clipboard.rows, history: clipboardHistory,
@@ -243,6 +253,7 @@ struct BrowserPanel: View {
                     .disabled(!available)
                     .help(browser.title)
                 }
+                ShelfButton(shelf: tabs.shelf, side: toolbarButtonSide, symbolSize: panelIconSize)
             }
             .padding(.horizontal, 12)
             .frame(height: toolbarHeight)
@@ -300,7 +311,7 @@ struct BrowserPanel: View {
         let titleWidth: CGFloat = 112
         let minimumSearchWidth: CGFloat = 112
         let showsNewTab = tabs.items.count == 1
-        let leadingControls = 3 * toolbarButtonSide + 2 * toolbarGroupInset + 1
+        let leadingControls = 4 * toolbarButtonSide + spacing + 2 * toolbarGroupInset + 1
         let newTabWidth = showsNewTab ? toolbarButtonSide + trailingSpacing : 0
         let reservedWidth = leadingControls + newTabWidth + 3 * spacing + 2 * inset + titleWidth
         let viewModesWidth = CGFloat(FileDisplayMode.allCases.count) * toolbarButtonSide + 2 * toolbarGroupInset + spacing
@@ -321,6 +332,7 @@ struct BrowserPanel: View {
                 .help(browser.title)
                 .frame(maxWidth: .infinity, alignment: .leading)
 
+            ShelfButton(shelf: tabs.shelf, side: toolbarButtonSide, symbolSize: panelIconSize)
             fileActions(includesDisplayModes: !showsViewModes)
             if showsViewModes { displayModeButtons }
 
@@ -648,6 +660,24 @@ struct PanelToolbarButton: View {
                 .glassEffect(.regular.interactive(), in: .circle)
         } else {
             button.buttonStyle(PanelButtonStyle(selected: selected, cornerRadius: side / 2))
+        }
+    }
+}
+
+private struct ShelfButton: View {
+    let shelf: FileShelf
+    let side: CGFloat
+    let symbolSize: CGFloat
+
+    var body: some View {
+        PanelToolbarButton(
+            title: shelf.isVisible ? L10n.text("隱藏暫存架") : L10n.text("顯示暫存架"),
+            symbol: shelf.items.isEmpty ? "tray" : "tray.full",
+            selected: shelf.isVisible || shelf.isDropTarget,
+            side: side,
+            symbolSize: symbolSize
+        ) {
+            shelf.isVisible.toggle()
         }
     }
 }

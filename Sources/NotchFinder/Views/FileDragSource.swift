@@ -90,7 +90,12 @@ final class FileDragTarget: NSView, NSDraggingSource {
     var files: () -> [URL] = { [] }
     var allowsMovingSelection = false
     var didEnd: () -> Void = {}
+    var didMove: (NSPoint) -> Void = { _ in }
+    var didDrag: (NSDragOperation) -> Void = { _ in }
     var selectOnPress: (() -> Void)?
+    /// Shelf items can be moved to other apps, and are not part of the current folder.
+    var isShelfItem = false
+    var browserEntryURL: URL? { isShelfItem ? nil : entry?.url }
     private var externalOperations: NSDragOperation = .copy
 
     override func hitTest(_ point: NSPoint) -> NSView? { nil }
@@ -99,7 +104,7 @@ final class FileDragTarget: NSView, NSDraggingSource {
         guard let entry, let window, window === event.window else { return false }
         let urls = files()
         guard !urls.isEmpty else { return false }
-        externalOperations = allowsMovingSelection && urls.count > 1 ? [.copy, .move, .link] : .copy
+        externalOperations = isShelfItem || (allowsMovingSelection && urls.count > 1) ? [.copy, .move, .link] : .copy
         let pointer = convert(event.locationInWindow, from: nil)
         let iconFrame = NSRect(x: pointer.x - 16, y: pointer.y - 16, width: 32, height: 32)
         let items = urls.map { url in
@@ -150,10 +155,16 @@ final class FileDragTarget: NSView, NSDraggingSource {
     }
 
     func draggingSession(_ session: NSDraggingSession, sourceOperationMaskFor context: NSDraggingContext) -> NSDragOperation {
-        context == .withinApplication ? [.copy, .move, .delete] : externalOperations
+        guard context == .withinApplication else { return externalOperations }
+        return isShelfItem ? [.copy, .move, .delete, .link] : [.copy, .move, .delete]
+    }
+
+    func draggingSession(_ session: NSDraggingSession, movedTo screenPoint: NSPoint) {
+        didMove(screenPoint)
     }
 
     func draggingSession(_ session: NSDraggingSession, endedAt screenPoint: NSPoint, operation: NSDragOperation) {
+        didDrag(operation)
         didEnd()
     }
 }

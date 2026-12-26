@@ -79,6 +79,7 @@ final class NotchController: NSObject {
     private var visibility = PanelVisibility()
     private var preferredPanelSize: CGSize
     private var sizeBeforeResize: CGSize?
+    private lazy var notchDrop = NotchDropWindow(shelf: tabs.shelf)
     private let finderInstalls = FinderInstallMonitor()
     private var hoverTimer: Timer?
     private var isStarted = false
@@ -338,10 +339,16 @@ final class NotchController: NSObject {
         let mouseDown = focusDesktop.isMouseButtonDown()
         if !mouseDown {
             idleDragChangeCount = NSPasteboard(name: .drag).changeCount
+            notchDrop.mouseIsUp(now: ProcessInfo.processInfo.systemUptime)
         }
         let insideTrigger = (settings.hoverEnabled || currentDisplay != nil) && display?.trigger?.contains(pointer) == true
-        let draggingFiles = mouseDown && currentDisplay == nil && insideTrigger
+        let filesOverNotch = mouseDown && insideTrigger && !notchDrop.isVisible
             && focusDesktop.dragPasteboardHasFiles(&idleDragChangeCount)
+        let draggingFiles = filesOverNotch && currentDisplay == nil
+        if filesOverNotch, currentDisplay != nil, let trigger = display?.trigger {
+            tabs.shelf.isVisible = true
+            notchDrop.show(over: trigger)
+        }
         let trackingEvents = RunLoop.main.currentMode == .eventTracking
         let automaticHide = settings.autoHide && !settings.panelPinned && panel?.attachedSheet == nil
         let overPanelWindow: () -> Bool = { [weak self] in
@@ -367,10 +374,12 @@ final class NotchController: NSObject {
         switch event {
         case .show:
             if let display {
-                if draggingFiles && tabs.showsClipboard {
-                    tabs.closeClipboard()
+                if draggingFiles {
+                    if tabs.showsClipboard { tabs.closeClipboard() }
+                    tabs.shelf.isVisible = true
                 }
                 present(on: display, manually: false)
+                if draggingFiles, let trigger = display.trigger { notchDrop.show(over: trigger) }
                 wasPointerInHoverFocusRegion = true
                 hoverFocusSuppressedOrigin = nil
                 if let panel, !mouseDown, !trackingEvents { focusPanelFromHover(panel) }
@@ -495,6 +504,7 @@ final class NotchController: NSObject {
         if let sheet = panel.attachedSheet { panel.endSheet(sheet, returnCode: .cancel) }
         finishResize()
         currentDisplay = nil
+        notchDrop.orderOut(nil)
         wasPointerInHoverFocusRegion = false
         hoverFocusSuppressedOrigin = nil
         updateHoverTimer()
@@ -512,6 +522,14 @@ final class NotchController: NSObject {
         panel.animatedContent.setExpanded(false, animated: animated, speed: settings.animation) { [weak panel] in
             panel?.orderOut(nil)
         }
+    }
+
+    /// Uncovers the windows below so the files can be dropped there. The drag continues without the panel.
+    func shelfDragMoved(to point: NSPoint) {
+        guard let panel, let currentDisplay, settings.autoHide, !settings.panelPinned,
+              !panel.frame.insetBy(dx: -5, dy: -5).contains(point),
+              currentDisplay.trigger?.contains(point) != true else { return }
+        dismiss(suppressUntilExit: false)
     }
 
     private func fileDragEnded() {
@@ -755,7 +773,8 @@ final class NotchController: NSObject {
                 update: { [weak self] delta in self?.resize(by: delta) },
                 end: { [weak self] in self?.finishResize() }
             ),
-            onFileDragEnded: { [weak self] in self?.fileDragEnded() }
+            onFileDragEnded: { [weak self] in self?.fileDragEnded() },
+            onShelfDragMoved: { [weak self] in self?.shelfDragMoved(to: $0) }
         ))
         panel.beforeActivating = { [weak self] in self?.clipboardPaste.captureTarget() }
         panel.onExplicitFocus = { [weak self] in self?.recordExplicitFocus() }

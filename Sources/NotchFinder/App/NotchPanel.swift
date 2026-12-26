@@ -432,7 +432,7 @@ final class NotchPanel: NSPanel, FilePreviewWindows, @preconcurrency QLPreviewPa
                 unmodified: unmodified,
                 onDisclosure: onDisclosure,
                 showsClipboard: tabs.showsClipboard,
-                entryURL: dragSource?.entry?.url,
+                entryURL: dragSource?.browserEntryURL,
                 browser: tabs.active.browser
             )
             if event.clickCount == 1, !event.modifierFlags.contains(.control),
@@ -508,7 +508,7 @@ final class NotchPanel: NSPanel, FilePreviewWindows, @preconcurrency QLPreviewPa
     }
 
     private func completeDoubleClick(at point: NSPoint, timestamp: TimeInterval) {
-        let targetURL = fileDragSource(at: point, in: table(at: point))?.entry?.url
+        let targetURL = fileDragSource(at: point, in: table(at: point))?.browserEntryURL
         doubleClick.completeIfNeeded(
             at: point,
             timestamp: timestamp,

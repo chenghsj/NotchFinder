@@ -72,6 +72,14 @@ struct FileEntry: Identifiable, Equatable, Sendable {
     }
 }
 
+extension FileEntry {
+    /// A placeholder until the item is read from disk.
+    init(unreadItemAt url: URL) {
+        self.init(url: url, name: url.lastPathComponent, isFolder: url.hasDirectoryPath, isSymbolicLink: false,
+                  fileKind: url.hasDirectoryPath ? .folder : .file, fileSize: -1, modified: .distantPast, added: .distantPast)
+    }
+}
+
 enum BrowserEdit: Equatable {
     case createFolder, rename(URL), goToFolder, createTag(Set<URL>), renameTag(String)
 
