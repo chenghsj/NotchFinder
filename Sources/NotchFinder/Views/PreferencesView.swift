@@ -339,12 +339,58 @@ struct PreferencesView: View {
                 }
                 .disabled(clipboardHistory.entries.isEmpty)
             }
+            Section(L10n.text("不記錄的 App")) {
+                ForEach(clipboardHistory.excludedApps, id: \.self) { identifier in
+                    let app = NSWorkspace.shared.urlForApplication(withBundleIdentifier: identifier)
+                    LabeledContent {
+                        Button(L10n.text("移除"), systemImage: "minus.circle") {
+                            clipboardHistory.setExcluded(false, app: identifier)
+                        }
+                        .labelStyle(.iconOnly)
+                        .buttonStyle(.borderless)
+                    } label: {
+                        Label {
+                            Text(app.map { FileManager.default.displayName(atPath: $0.path) } ?? identifier)
+                        } icon: {
+                            if let app {
+                                Image(nsImage: NSWorkspace.shared.icon(forFile: app.path)).resizable().frame(width: 18, height: 18)
+                            } else {
+                                Image(systemName: "app.dashed")
+                            }
+                        }
+                    }
+                }
+                Button(L10n.text("加入 App…"), action: chooseExcludedClipboardApp)
+                Text(L10n.text("記錄歷史時，從這些 App 複製的內容不會儲存，也不會顯示在剪貼簿中。"))
+                    .font(.caption)
+                    .foregroundStyle(.secondary)
+            }
             if clipboardHistory.storageFailed {
                 Label(L10n.text("無法存取本機剪貼簿歷史"), systemImage: "exclamationmark.circle")
                     .foregroundStyle(.secondary)
             }
         }
         .formStyle(.grouped)
+    }
+
+    private func chooseExcludedClipboardApp() {
+        let panel = NSOpenPanel()
+        panel.allowedContentTypes = [.application]
+        panel.allowsMultipleSelection = true
+        panel.canChooseDirectories = false
+        panel.directoryURL = DiskImageInstall.applicationsDirectory
+        panel.prompt = L10n.text("加入")
+        let completion: (NSApplication.ModalResponse) -> Void = { response in
+            guard response == .OK else { return }
+            for identifier in panel.urls.compactMap({ Bundle(url: $0)?.bundleIdentifier }) {
+                clipboardHistory.setExcluded(true, app: identifier)
+            }
+        }
+        if let window = NSApp.keyWindow {
+            panel.beginSheetModal(for: window, completionHandler: completion)
+        } else {
+            panel.begin(completionHandler: completion)
+        }
     }
 
     private var keyBindings: some View {

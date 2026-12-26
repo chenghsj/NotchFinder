@@ -81,12 +81,13 @@ extension FileEntry {
 }
 
 enum BrowserEdit: Equatable {
-    case createFolder, rename(URL), goToFolder, createTag(Set<URL>), renameTag(String)
+    case createFolder, rename(URL), renameItems([URL]), goToFolder, createTag(Set<URL>), renameTag(String)
 
     var title: String {
         switch self {
         case .createFolder: L10n.text("新增資料夾")
         case .rename: L10n.text("重新命名")
+        case .renameItems(let items): L10n.text("重新命名 %@ 個項目", String(describing: items.count))
         case .goToFolder: L10n.text("前往資料夾")
         case .createTag: L10n.text("新增標籤")
         case .renameTag: L10n.text("重新命名標籤")
@@ -97,14 +98,14 @@ enum BrowserEdit: Equatable {
         switch self {
         case .goToFolder: L10n.text("資料夾路徑")
         case .createTag, .renameTag: L10n.text("標籤名稱")
-        case .createFolder, .rename: L10n.text("名稱")
+        case .createFolder, .rename, .renameItems: L10n.text("名稱")
         }
     }
 
     var showsTagColorPicker: Bool {
         switch self {
         case .createTag, .renameTag: true
-        case .createFolder, .rename, .goToFolder: false
+        case .createFolder, .rename, .renameItems, .goToFolder: false
         }
     }
 }

@@ -180,7 +180,7 @@ final class FileBrowser {
         let initial: Destination = switch initialSearch {
         case .recents: .recentItems
         case .tag(let name): .tag(name)
-        case nil: .folder(folder)
+        case .name, nil: .folder(folder)
         }
         destination = initial
         displayMode = settings.displayMode(for: initial)
@@ -217,9 +217,56 @@ final class FileBrowser {
         return chain.reversed()
     }
 
-    deinit { filterTask?.cancel() }
+    /// Matches from folders below the current one, shown after the current folder's own matches.
+    private var subfolderMatches: [FileEntry] = []
+    @ObservationIgnored private var subfolderSearch: (query: String, folder: URL, hidden: Bool)?
+    @ObservationIgnored private var subfolderTask: Task<Void, Never>?
+    var searchesSubfolders: Bool { settings.searchesSubfolders }
+    deinit {
+        filterTask?.cancel()
+        subfolderTask?.cancel()
+    }
 
-    var displayedEntries: [FileEntry] { filteredEntries ?? entries }
+    var displayedEntries: [FileEntry] {
+        guard let filteredEntries else { return entries }
+        return subfolderMatches.isEmpty ? filteredEntries : filteredEntries + subfolderMatches
+    }
+
+    func setSearchesSubfolders(_ value: Bool) {
+        guard settings.searchesSubfolders != value else { return }
+        settings.searchesSubfolders = value
+        filterDidChange()
+    }
+
+    private func updateSubfolderSearch(for query: String) {
+        guard !query.isEmpty, settings.searchesSubfolders, !showsTrash, case .folder(let folder) = destination else {
+            subfolderTask?.cancel()
+            subfolderTask = nil
+            subfolderSearch = nil
+            subfolderMatches = []
+            return
+        }
+        // A refresh of the folder keeps the matches already found for the same search.
+        if let subfolderSearch, subfolderSearch == (query, folder, showsHidden) { return }
+        subfolderSearch = (query, folder, showsHidden)
+        subfolderTask?.cancel()
+        subfolderMatches = []
+        let hidden = showsHidden
+        subfolderTask = Task { [weak self] in
+            // Wait for a pause in typing before asking Spotlight.
+            try? await Task.sleep(for: .milliseconds(250))
+            guard !Task.isCancelled,
+                  let found = try? await SpotlightFileSearch.read(in: .name(query, in: folder), includeHidden: hidden),
+                  !Task.isCancelled, let self else { return }
+            let parent = FileBrowser.canonicalFolderPath(folder)
+            // The current folder's own items are already listed by the filter.
+            subfolderMatches = found.filter {
+                FileBrowser.canonicalFolderPath($0.url.deletingLastPathComponent()) != parent
+            }
+            subfolderTask = nil
+            listingRevision &+= 1
+        }
+    }
 
     private func filterDidChange() {
         let wasFiltering = isFiltering
@@ -233,6 +280,7 @@ final class FileBrowser {
         filterTask = nil
         listingRevision &+= 1
         let query = filter.trimmingCharacters(in: .whitespacesAndNewlines)
+        updateSubfolderSearch(for: query)
         guard !query.isEmpty else {
             filteredEntries = nil
             isFiltering = false
@@ -640,6 +688,10 @@ final class FileBrowser {
                 let stem = (editText as NSString).deletingPathExtension
                 selection = NSRange(location: 0, length: stem.utf16.count)
             }
+        case .renameItems(let items):
+            // Start from the first item's name so a small edit is enough.
+            guard items.count > 1, let first = items.first else { return }
+            editText = first.deletingPathExtension().lastPathComponent
         case .goToFolder:
             if editing != .goToFolder { editText = directory.path }
         case .createTag:
@@ -667,6 +719,9 @@ final class FileBrowser {
             case .rename(let item):
                 let name = try LocalFileOperations.checkedName(editText)
                 updateFiles { try LocalFileOperations.rename(item, to: name) }
+            case .renameItems(let items):
+                let name = try LocalFileOperations.checkedName(editText)
+                updateFiles { try LocalFileOperations.renameNumbered(items, to: name) }
             case .goToFolder:
                 let path = (editText.trimmingCharacters(in: .whitespacesAndNewlines) as NSString).expandingTildeInPath
                 if !path.isEmpty {

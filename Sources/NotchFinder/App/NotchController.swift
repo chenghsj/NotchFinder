@@ -678,6 +678,7 @@ final class NotchController: NSObject {
         case .reveal: browser.revealInFinder(selection)
         case .rename:
             if !browser.showsTrash, selection.count == 1, let item = selection.first { startEditing(.rename(item)) }
+            else if case let items = browser.batchRenameTargets(selection), !items.isEmpty { startEditing(.renameItems(items)) }
         case .newFolder:
             if !browser.showsTrash { startEditing(.createFolder) }
         case .newTag:

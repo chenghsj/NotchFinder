@@ -282,6 +282,52 @@ extension FileBrowser {
         }
     }
 
+    // MARK: - Share, Terminal, Alias
+
+    func shareItems(_ items: Set<URL>) {
+        let chosen = urls(for: items)
+        guard !showsTrash, !chosen.isEmpty, let view = NSApp.keyWindow?.contentView,
+              let window = view.window else { return }
+        let point = view.convert(window.mouseLocationOutsideOfEventStream, from: nil)
+        NSSharingServicePicker(items: chosen)
+            .show(relativeTo: NSRect(x: point.x, y: point.y, width: 1, height: 1), of: view, preferredEdge: .minY)
+    }
+
+    /// The folders a terminal would open: every selected item when all are folders, or the current folder with no selection.
+    func terminalFolders(for items: Set<URL>) -> [URL] {
+        guard !showsTrash else { return [] }
+        if items.isEmpty { return isBrowsingFolder ? [directory] : [] }
+        let chosen = entries(matching: items)
+        return chosen.allSatisfy(\.isFolder) ? chosen.map(\.url) : []
+    }
+
+    func openInTerminal(_ items: Set<URL>) {
+        let folders = terminalFolders(for: items)
+        guard !folders.isEmpty else { return }
+        guard let terminal = NSWorkspace.shared.urlForApplication(withBundleIdentifier: "com.apple.Terminal") else {
+            showOperationMessage(L10n.text("找不到「終端機」"))
+            return
+        }
+        recordOpen()
+        NSWorkspace.shared.open(folders, withApplicationAt: terminal, configuration: .init()) { [weak self] _, error in
+            guard let error else { return }
+            Task { @MainActor in self?.showOperationMessage(error.localizedDescription) }
+        }
+    }
+
+    func makeAliases(_ items: Set<URL>) {
+        guard !showsTrash else { return }
+        let chosen = urls(for: items)
+        guard !chosen.isEmpty else { return }
+        updateFiles { try LocalFileOperations.makeAliases(chosen) }
+    }
+
+    /// The selected items in the order the list shows them, when a numbered rename applies.
+    func batchRenameTargets(_ items: Set<URL>) -> [URL] {
+        guard !showsTrash, items.count > 1 else { return [] }
+        return urls(for: items)
+    }
+
     func compressItems(_ items: Set<URL>) {
         guard !showsTrash else { return }
         let chosen = urls(for: items)

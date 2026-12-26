@@ -197,6 +197,7 @@ final class NotchSettings {
             showsHiddenItemsDidChange?(showsHiddenItems)
         }
     }
+    var searchesSubfolders: Bool { didSet { defaults.set(searchesSubfolders, forKey: "searchesSubfolders") } }
     var hoverDelay: Double { didSet { defaults.set(hoverDelay, forKey: "hoverDelay") } }
     var autoHide: Bool { didSet { defaults.set(autoHide, forKey: "autoHide") } }
     var hideDelay: Double { didSet { defaults.set(hideDelay, forKey: "hideDelay") } }
@@ -276,6 +277,7 @@ final class NotchSettings {
         allowsAgentAccess = defaults.bool(forKey: "allowsAgentAccess")
         hoverEnabled = defaults.object(forKey: "hoverEnabled") as? Bool ?? true
         showsHiddenItems = defaults.bool(forKey: "showsHiddenItems")
+        searchesSubfolders = defaults.bool(forKey: "searchesSubfolders")
         hoverDelay = Self.delay(defaults.object(forKey: "hoverDelay"), fallback: 0.15)
         autoHide = defaults.object(forKey: "autoHide") as? Bool ?? true
         hideDelay = Self.delay(defaults.object(forKey: "hideDelay"), fallback: 0.24)

@@ -23,6 +23,39 @@ extension AppKitTests.ClipboardHistoryStoreTests {
         #expect(try ClipboardHistoryStore(url: fixture.archive).load().entries.map(\.contents) == [.text("B")])
     }
 
+    @Test func copiesFromExcludedAppsAreNeitherRecordedNorShown() throws {
+        let fixture = try Fixture()
+        defer { fixture.cleanUp() }
+        let board = NSPasteboard.withUniqueName()
+        defer { board.releaseGlobally() }
+        var frontmost: String? = "com.example.editor"
+        let history = ClipboardHistory(pasteboard: board, defaults: fixture.defaults, storageURL: fixture.archive,
+                                       frontmostApp: { frontmost })
+        history.setExcluded(true, app: "com.example.passwords")
+        history.setRecording(true)
+        history.setPreviewVisible(true)
+        defer { history.setRecording(false); history.setPreviewVisible(false) }
+
+        frontmost = "com.example.passwords"
+        try #require(ClipboardContents.text("secret").write(to: board))
+        history.sample(allowPrompt: true)
+        #expect(history.entries.isEmpty)
+        #expect(history.timeline.rows.isEmpty)
+
+        frontmost = "com.example.editor"
+        // Sampling the same copy again from another app must not reveal it.
+        history.sample(allowPrompt: true)
+        #expect(history.timeline.rows.isEmpty)
+        try #require(ClipboardContents.text("public").write(to: board))
+        history.sample(allowPrompt: true)
+        #expect(history.entries.map(\.contents) == [.text("public")])
+
+        history.setExcluded(false, app: "com.example.passwords")
+        #expect(history.excludedApps.isEmpty)
+        let reloaded = ClipboardHistory(pasteboard: board, defaults: fixture.defaults, storageURL: fixture.archive)
+        #expect(reloaded.excludedApps.isEmpty)
+    }
+
     @Test func clipboardSearchPublishesOnlyMatchesForTheCurrentQueryAndRows() async throws {
         let text = ClipboardHistory.Row.recorded(.init(copiedAt: .now, contents: .text("Café near home")))
         let file = ClipboardHistory.Row.current(.init(contents: .files([URL(filePath: "/tmp/CAFE.pdf")]), changeCount: 1))

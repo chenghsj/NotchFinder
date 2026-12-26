@@ -18,6 +18,9 @@ struct BrowserPathBar: View {
             Group {
                 if let search = browser.destination.spotlightSearch {
                     switch search {
+                    case .name:
+                        // A name search runs inside a folder, which shows its path instead.
+                        EmptyView()
                     case .recents:
                         Label(browser.title, systemImage: "clock")
                             .font(settings.panelFont(size: panelTextSize - 1))

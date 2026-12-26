@@ -1963,6 +1963,49 @@ extension AppKitTests.ArchitectureRegressionTests {
     }
 
     @Test @available(macOS 14.4, *)
+    func fileCommandsOfferSharingAliasesTerminalAndNumberedRename() async throws {
+        let fixture = try TestWorkspace()
+        defer { fixture.cleanUp() }
+        let file = fixture.directory.appending(path: "Note.txt")
+        let folder = fixture.directory.appending(path: "Folder", directoryHint: .isDirectory)
+        try Data().write(to: file)
+        try FileManager.default.createDirectory(at: folder, withIntermediateDirectories: false)
+        let browser = FileBrowser(initialDirectory: fixture.directory, settings: NotchSettings(defaults: fixture.defaults))
+        browser.reload()
+        try await waitUntil { !browser.isLoading && browser.entries.count == 2 }
+        func menu(_ items: Set<URL>) -> NSMenu {
+            NSHostingMenu(rootView: FileCommands(browser: browser, items: items, cleanupInstaller: false))
+        }
+        let fileID = try #require(browser.entries.first { !$0.isFolder }?.id)
+        let folderID = try #require(browser.entries.first(where: \.isFolder)?.id)
+        let terminal = L10n.text("在終端機開啟")
+        let renameAll = L10n.text("重新命名 %@ 個項目…", "2")
+
+        let fileMenu = menu([fileID])
+        #expect(fileMenu.item(withTitle: L10n.text("分享…")) != nil)
+        #expect(fileMenu.item(withTitle: L10n.text("製作替身")) != nil)
+        #expect(fileMenu.item(withTitle: L10n.text("重新命名")) != nil)
+        #expect(fileMenu.item(withTitle: terminal) == nil)
+        #expect(menu([folderID]).item(withTitle: terminal) != nil)
+        #expect(menu([]).item(withTitle: terminal) != nil)
+
+        let both = menu([fileID, folderID])
+        #expect(both.item(withTitle: renameAll) != nil)
+        #expect(both.item(withTitle: L10n.text("重新命名")) == nil)
+        #expect(both.item(withTitle: terminal) == nil)
+
+        // The numbered rename starts from the first listed item's name and applies in list order.
+        let targets = browser.batchRenameTargets([fileID, folderID])
+        browser.beginEditing(.renameItems(targets))
+        #expect(browser.editing == .renameItems(targets))
+        browser.editText = "Trip"
+        browser.commitEditing()
+        try await waitUntil { !browser.isUpdatingFiles && browser.editing == nil }
+        let names = try FileManager.default.contentsOfDirectory(atPath: fixture.directory.path).filter { !$0.hasPrefix(".") }
+        #expect(Set(names) == ["Trip 1", "Trip 2.txt"] || Set(names) == ["Trip 2", "Trip 1.txt"])
+    }
+
+    @Test @available(macOS 14.4, *)
     func fileTagMenuShowsListedTagsThenReconcilesExternalEdits() async throws {
         let fixture = try TestWorkspace()
         defer { fixture.cleanUp() }
