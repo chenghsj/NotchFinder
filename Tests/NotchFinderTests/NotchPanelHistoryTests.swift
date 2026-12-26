@@ -451,6 +451,68 @@ extension AppKitTests.NotchPanelHistoryTests {
 }
 
 @MainActor
+@Test func screenChangeKeepsHoverOpenedPanelAutoHiding() throws {
+    let app = NSApplication.shared
+    let appearance = app.appearance
+    defer { app.appearance = appearance }
+    let suite = "local.notchfinder.panel-screen-change-tests.\(UUID())"
+    let defaults = try #require(UserDefaults(suiteName: suite))
+    defer { defaults.removePersistentDomain(forName: suite) }
+
+    let root = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+    defer { try? FileManager.default.removeItem(at: root) }
+    try FileManager.default.createDirectory(at: root, withIntermediateDirectories: true)
+
+    let focusDesktop = PanelFocusDesktop(
+        isCurrentAppActive: { true },
+        frontmostApplication: { nil },
+        activateCurrentApp: {},
+        isMouseButtonDown: { false },
+        isWindowTopmost: { window, point in window.frame.contains(point) }
+    )
+    let settings = NotchSettings(defaults: defaults)
+    settings.hoverEnabled = true
+    settings.autoHide = true
+    settings.hoverDelay = 0
+    settings.hideDelay = 0
+    settings.animation = .off
+    let board = NSPasteboard.withUniqueName()
+    defer { board.releaseGlobally() }
+    let clipboard = ClipboardHistory(pasteboard: board, defaults: defaults, storageURL: root.appending(path: "history.plist"))
+    let controller = NotchController(settings: settings, shortcuts: PanelShortcuts(defaults: defaults),
+                                     clipboardHistory: clipboard, focusDesktop: focusDesktop)
+    controller.start()
+    defer {
+        controller.prepareToShowPreferences()
+        controller.stop()
+    }
+
+    let screen = try #require(NSScreen.main)
+    let notch = NotchGeometry(screen: screen)
+    let trigger = NotchGeometry.trigger(frame: screen.frame, visibleFrame: screen.visibleFrame, notch: notch)
+    let outsidePoint = NSPoint(x: screen.visibleFrame.minX + 12, y: screen.visibleFrame.minY + 12)
+
+    controller.updateHover(at: NSPoint(x: trigger.midX, y: trigger.midY))
+    #expect(controller.isPanelVisible)
+
+    // A Dock or resolution change must not turn the hover session into a manual one that waits for the pointer.
+    NotificationCenter.default.post(name: NSApplication.didChangeScreenParametersNotification, object: app)
+    #expect(controller.isPanelVisible)
+    controller.updateHover(at: outsidePoint)
+    #expect(!controller.isPanelVisible)
+}
+
+@Test func screenChangeKeepsPanelOnItsDisplay() {
+    // The panel stays on its own display, even when the pointer is on another one.
+    #expect(NotchController.displayIndex(keeping: 7, among: [3, 7], pointerIndex: 0) == 1)
+    // When that display is gone, the panel follows the pointer, then falls back to the first display.
+    #expect(NotchController.displayIndex(keeping: 7, among: [3, 5], pointerIndex: 1) == 1)
+    #expect(NotchController.displayIndex(keeping: 7, among: [3, 5], pointerIndex: nil) == 0)
+    #expect(NotchController.displayIndex(keeping: nil, among: [3], pointerIndex: nil) == 0)
+    #expect(NotchController.displayIndex(keeping: 7, among: [], pointerIndex: nil) == nil)
+}
+
+@MainActor
 @Test func backNavigationCanonicalizesFoldersAndSkipsRemovedOrDuplicateHistory() async throws {
     let suite = "local.notchfinder.history-canonical-tests.\(UUID())"
     let defaults = try #require(UserDefaults(suiteName: suite))
