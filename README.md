@@ -28,7 +28,7 @@ curl -fL -o "$dmg" \
 
 ### Open for the first time
 
-The app uses an ad hoc signature. If macOS displays a verification warning, confirm that the DMG came from this project's GitHub Releases before proceeding.
+The app is signed with an Apple Development certificate and is not notarized by Apple. If macOS displays a verification warning, confirm that the DMG came from this project's GitHub Releases before proceeding.
 
 1. After trying to open Notch Finder, go to **System Settings → Privacy & Security**.
 2. Scroll to **Security**, choose **Open Anyway**, and confirm when prompted. [Apple's instructions](https://support.apple.com/en-us/102445)
