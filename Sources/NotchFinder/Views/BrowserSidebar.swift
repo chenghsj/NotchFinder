@@ -56,6 +56,7 @@ struct BrowserSidebar: View {
                 .padding(.horizontal, toolbarInset)
                 .frame(height: toolbarHeight)
             }
+            .overlay { ShelfDropRegion(shelf: tabs.shelf) }
 
             locationsList
 

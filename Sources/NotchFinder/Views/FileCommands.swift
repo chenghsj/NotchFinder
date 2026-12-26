@@ -40,6 +40,7 @@ struct FileCommands: View {
                 }
                 Button(L10n.text("壓縮")) { browser.compressItems(items) }
                     .disabled(browser.isUpdatingFiles)
+                Button(L10n.text("加入暫存架")) { browser.addToShelf(items) }
                 tagsMenu
             }
             Divider()

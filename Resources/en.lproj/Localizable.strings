@@ -389,3 +389,14 @@
 "允許" = "Allow";
 "不允許" = "Don’t Allow";
 "每次重新開啟 Notch Finder 後，第一次收到指令時會再次詢問。" = "Notch Finder asks again when it receives the first command after each launch.";
+"暫存架" = "Shelf";
+"顯示暫存架" = "Show Shelf";
+"隱藏暫存架" = "Hide Shelf";
+"加入暫存架" = "Add to Shelf";
+"從暫存架移除" = "Remove from Shelf";
+"清空" = "Clear";
+"清空暫存架" = "Clear Shelf";
+"把檔案拖到這裡，收集後再一起拖出" = "Drag files here to collect them, then drag them out together";
+"全部（%@）" = "All (%@)";
+"拖曳這裡，一次拖出全部項目" = "Drag this to take out every item at once";
+"找不到「%@」" = "Can’t find “%@”";

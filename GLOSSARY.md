@@ -20,6 +20,10 @@ Bringing the visible tab’s folder and expanded subfolders up to date with chan
 
 The original location of a specific item in Trash. Put Back uses this location to restore the item.
 
+**Shelf**
+
+A row of references to files collected from different folders. Files stay in place, and an item leaves the shelf once it is dropped somewhere else.
+
 **Panel search**
 
 The search field for the current file view or clipboard. Each tab keeps its own file query, separate from the clipboard query.

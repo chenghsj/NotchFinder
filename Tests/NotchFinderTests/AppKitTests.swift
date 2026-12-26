@@ -11,6 +11,7 @@ enum AppKitTests {
     @MainActor struct ClipboardHistoryStoreTests {}
     @MainActor struct DockIconVisibilityTests {}
     @MainActor struct FilePreviewSessionTests {}
+    @MainActor struct FileShelfTests {}
     @MainActor struct FinderFeaturesTests {}
     @MainActor struct FolderPreviewPanelTests {}
     @MainActor struct NotchPanelHistoryTests {}
