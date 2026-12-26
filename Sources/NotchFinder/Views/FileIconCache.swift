@@ -32,10 +32,19 @@ enum FileIconCache {
         }
     }
 
-    private static let cache: NSCache<NSString, NSImage> = {
+    /// Rendered bitmaps, which are slow to produce and hold their full size in memory.
+    private static let thumbnails: NSCache<NSString, NSImage> = {
         let cache = NSCache<NSString, NSImage>()
         cache.countLimit = 512
         cache.totalCostLimit = 48 * 1024 * 1024
+        return cache
+    }()
+
+    /// System icons advertise every size up to 1024 pixels but only render the ones drawn. Counting
+    /// their largest size as memory would leave room for three icons and push out every thumbnail.
+    private static let systemIcons: NSCache<NSString, NSImage> = {
+        let cache = NSCache<NSString, NSImage>()
+        cache.countLimit = 512
         return cache
     }()
 
@@ -62,9 +71,22 @@ enum FileIconCache {
         return max(1, fallback)
     }
 
+    // A failed thumbnail falls back to a system icon, so the image decides where it belongs.
+    private static func store(_ image: NSImage, forKey key: NSString) {
+        if image.representations.count > 1 {
+            systemIcons.setObject(image, forKey: key)
+        } else {
+            thumbnails.setObject(image, forKey: key, cost: imageCost(image))
+        }
+    }
+
+    private static func cachedImage(forKey key: NSString) -> NSImage? {
+        thumbnails.object(forKey: key) ?? systemIcons.object(forKey: key)
+    }
+
     private static func storeLoadedImage(_ image: NSImage, for entry: FileEntry, key: NSString, folderColor: FinderTagColor?) {
         guard !Task.isCancelled else { return }
-        cache.setObject(image, forKey: key, cost: imageCost(image))
+        store(image, forKey: key)
         latestByPath.setObject(PathEntry(color: folderColor, image: image), forKey: entry.url.path as NSString)
     }
 
@@ -75,19 +97,19 @@ enum FileIconCache {
     }
 
     static func cachedImage(for entry: FileEntry) -> NSImage? {
-        cache.object(forKey: cacheKey(for: entry))
+        cachedImage(forKey: cacheKey(for: entry))
     }
 
     static func image(for entry: FileEntry, iconProvider: (String) -> NSImage = NSWorkspace.shared.icon(forFile:)) -> NSImage {
         let key = cacheKey(for: entry)
-        if let existing = cache.object(forKey: key) { return existing }
+        if let existing = cachedImage(forKey: key) { return existing }
         let base = iconProvider(entry.url.path)
         let resolved = if let color = entry.folderTagColor {
             tintedFolderIcon(base, color: color)
         } else {
             base
         }
-        cache.setObject(resolved, forKey: key, cost: imageCost(resolved))
+        store(resolved, forKey: key)
         latestByPath.setObject(PathEntry(color: entry.folderTagColor, image: resolved), forKey: entry.url.path as NSString)
         return resolved
     }
@@ -119,7 +141,7 @@ enum FileIconCache {
 
     static func loadIcon(for entry: FileEntry, scale: CGFloat) async -> NSImage {
         let key = cacheKey(for: entry)
-        if let existing = cache.object(forKey: key) { return existing }
+        if let existing = cachedImage(forKey: key) { return existing }
         if let tagColor = entry.folderTagColor {
             let loaded = await loadColoredFolderIcon(at: entry.url, color: tagColor, scale: scale)
             storeLoadedImage(loaded, for: entry, key: key, folderColor: tagColor)

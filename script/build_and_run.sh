@@ -208,13 +208,24 @@ if [[ -z "$SIGNING_IDENTITY" ]]; then
   SIGNING_IDENTITY="$(/usr/bin/security find-identity -v -p codesigning 2>/dev/null |
     /usr/bin/awk '/"Apple Development:/ {identity = $2; count++} END {if (count == 1) print identity}')"
 fi
-SIGN=(/usr/bin/codesign --force --sign "${SIGNING_IDENTITY:--}" --timestamp=none)
+# Hardened Runtime keeps other programs from injecting code and using the app's file permissions.
+SIGN=(/usr/bin/codesign --force --sign "${SIGNING_IDENTITY:--}" --options runtime --timestamp=none)
 for component in "$SPARKLE_VERSION/Autoupdate" "$SPARKLE_VERSION/Updater.app" "$SPARKLE_VERSION"/XPCServices/*.xpc; do
   [[ -e "$component" ]] || continue
   "${SIGN[@]}" --preserve-metadata=identifier,entitlements "$component"
 done
 "${SIGN[@]}" "$SPARKLE_FRAMEWORK"
-"${SIGN[@]}" "$APP_BUNDLE"
+ENTITLEMENTS="$BUILD_DIR/.build/$APP_NAME.entitlements"
+/usr/bin/plutil -create xml1 "$ENTITLEMENTS"
+# Library validation compares team identifiers. A signature without one could not load Sparkle.
+if [[ "$(/usr/bin/codesign -dv "$SPARKLE_FRAMEWORK" 2>&1)" == *"TeamIdentifier=not set"* ]]; then
+  /usr/bin/plutil -insert 'com\.apple\.security\.cs\.disable-library-validation' -bool true "$ENTITLEMENTS"
+fi
+# LLDB cannot start or attach to a hardened app without this.
+if [[ "$MODE" == "--debug" ]]; then
+  /usr/bin/plutil -insert 'com\.apple\.security\.get-task-allow' -bool true "$ENTITLEMENTS"
+fi
+"${SIGN[@]}" --entitlements "$ENTITLEMENTS" "$APP_BUNDLE"
 
 if [[ "$CONFIGURATION" == "release" && -z "$TEST_DIR" ]]; then
   archive_release_symbols
@@ -239,6 +250,8 @@ run_test_app() {
   fi
 
   TEST_LAUNCH_ATTEMPTED=true
+  # Checks can drive the isolated copy with "$NOTCH_FINDER_TEST_APP_BUNDLE/Contents/MacOS/NotchFinder" agent.
+  /usr/bin/defaults write "$BUNDLE_ID" allowsAgentAccess -bool true
   /usr/bin/open "${open_args[@]}"
   NOTCH_FINDER_TEST_APP_PID="$(test_app pid)"
 

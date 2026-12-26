@@ -182,15 +182,19 @@ extension FileBrowser {
     }
 
     var canPasteItems: Bool {
-        guard isBrowsingFolder, !isUpdatingFiles else { return false }
-        guard let trash = sidebar.trashDirectory?.resolvingSymlinksInPath() else { return true }
-        let target = directory.resolvingSymlinksInPath()
+        isBrowsingFolder && !isUpdatingFiles && !isInTrash(directory)
+    }
+
+    /// Whether `folder` is the Trash or somewhere inside it.
+    func isInTrash(_ folder: URL) -> Bool {
+        guard let trash = sidebar.trashDirectory?.resolvingSymlinksInPath() else { return false }
+        let target = folder.resolvingSymlinksInPath()
         var relationship = FileManager.URLRelationship.other
         do {
             try FileManager.default.getRelationship(&relationship, ofDirectoryAt: trash, toItemAt: target)
-            return relationship == .other
+            return relationship != .other
         } catch {
-            return !target.pathComponents.starts(with: trash.pathComponents)
+            return target.pathComponents.starts(with: trash.pathComponents)
         }
     }
 

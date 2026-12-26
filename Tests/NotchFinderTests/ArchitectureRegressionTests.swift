@@ -3208,6 +3208,31 @@ extension AppKitTests.ArchitectureRegressionTests {
         #expect(!manager.fileExists(atPath: copiedURL.path))
     }
 
+    @Test func systemIconsDoNotPushThumbnailsOutOfTheIconCache() {
+        func entry(_ name: String) -> FileEntry {
+            FileEntry(url: URL(filePath: "/tmp/notchfinder-icon-cache-\(UUID().uuidString)-\(name)"), name: name,
+                      isFolder: false, isSymbolicLink: false, fileKind: .file, fileSize: 1,
+                      modified: .distantPast, added: .distantPast)
+        }
+        func image(sides: [Int]) -> NSImage {
+            let image = NSImage(size: NSSize(width: 32, height: 32))
+            for side in sides {
+                image.addRepresentation(NSBitmapImageRep(
+                    bitmapDataPlanes: nil, pixelsWide: side, pixelsHigh: side, bitsPerSample: 8, samplesPerPixel: 4,
+                    hasAlpha: true, isPlanar: false, colorSpaceName: .deviceRGB, bytesPerRow: 0, bitsPerPixel: 0)!)
+            }
+            return image
+        }
+        // Like system icons, one image offers every size, the largest counting as 16 MB.
+        let icon = image(sides: [32, 2_048])
+        let photos = (0..<20).map { entry("\($0).png") }
+        let documents = (0..<20).map { entry("\($0).txt") }
+        for photo in photos { _ = FileIconCache.image(for: photo) { _ in image(sides: [256]) } }
+        for document in documents { _ = FileIconCache.image(for: document) { _ in icon } }
+        #expect(photos.allSatisfy { FileIconCache.cachedImage(for: $0) != nil })
+        #expect(documents.allSatisfy { FileIconCache.cachedImage(for: $0) === icon })
+    }
+
     @Test func fileIconCacheInvalidatesModifiedEntriesAndResizeGripTracksLanguage() throws {
         let url = URL(filePath: "/tmp/notchfinder-icon-cache-\(UUID().uuidString)")
         let t0 = Date(timeIntervalSinceReferenceDate: 1_000)

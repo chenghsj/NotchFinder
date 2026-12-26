@@ -120,6 +120,29 @@ To uninstall, open **Settings → Uninstall** and confirm. Notch Finder moves it
 
 Change key bindings in **Settings → Keyboard Shortcuts**.
 
+## Control from an agent or script
+
+AI agents and scripts can operate the running app from the command line. This is off by default. Turn on **Settings → General → Allow Agent Control**, then run the `agent` command inside the app bundle.
+
+```sh
+notch="/Applications/NotchFinder.app/Contents/MacOS/NotchFinder"
+"$notch" agent help                               # every command and its arguments
+"$notch" agent select ~/Downloads/report.pdf      # browse to a file and select it
+"$notch" agent preview                            # open the panel and preview the selection
+"$notch" agent move ~/Downloads/a.png ~/Downloads/b.png ~/Pictures
+"$notch" agent undo
+```
+
+The setting alone does not grant access, because other programs can change saved preferences. Notch Finder asks you when the first command arrives after each launch, and that command waits for your answer. Allowing it lasts until you quit the app. Declining turns the setting off. Turning the setting on yourself also counts as allowing it until you quit.
+
+Each command prints one line of JSON with `ok`, and `error` when it fails. Browsing commands return the resulting `status`, `list` returns a `listing`, and file operations return the resulting `paths`. If only some items fail, `ok` is false and `paths` lists the items that were changed. To let an agent find the commands by itself, tell it to run `agent help` first, for example in your `AGENTS.md`.
+
+File operations never replace an existing item, and they share the app's undo history. Agents cannot delete items permanently or read clipboard contents.
+
+Programs can also connect directly to the Unix socket at `~/Library/Application Support/Notch Finder/agent.sock`. Send one line such as `{"command":"rename","paths":["/absolute/path.txt"],"value":"new.txt"}` per connection and read one line back. `paths` and `value` hold the arguments shown by `agent help`, in the same order.
+
+Only programs running under your macOS account can connect, and nothing is exposed to the network. While the setting is on, those programs can also reach folders that you allowed Notch Finder to access, such as through Full Disk Access.
+
 ## Permissions and clipboard history
 
 - If macOS blocks access to Trash or another protected folder, go to **Settings → File Browser → Permissions** and click **Open System Settings…** to add Notch Finder to **Full Disk Access**. You can choose **Later** when prompted at launch.
@@ -136,7 +159,9 @@ swift test
 
 The build script uses the Apple Development identity in your keychain if there is exactly one available. It otherwise signs the bundle ad hoc. Set `NOTCH_FINDER_SIGNING_IDENTITY` to use a specific identity across rebuilds.
 
-For interactive UI testing, run `./script/build_and_run.sh --test` and press Enter in the terminal when finished. Add `--settings` to start in Settings. For automated checks, pass the check command after `--`. It receives `NOTCH_FINDER_TEST_APP_PID` and `NOTCH_FINDER_TEST_APP_BUNDLE` in its environment. The test copy quits when the check command exits or the session is interrupted.
+Builds use Hardened Runtime, so other programs cannot inject code and use the file permissions that you gave Notch Finder. Run `./script/test_hardened_runtime.sh dist/NotchFinder.app` to check a build. Ad hoc builds turn off library validation because they could not load Sparkle otherwise. `--debug` builds let debuggers attach, so do not distribute them.
+
+For interactive UI testing, run `./script/build_and_run.sh --test` and press Enter in the terminal when finished. Add `--settings` to start in Settings. For automated checks, pass the check command after `--`. It receives `NOTCH_FINDER_TEST_APP_PID` and `NOTCH_FINDER_TEST_APP_BUNDLE` in its environment. The test copy quits when the check command exits or the session is interrupted. Agent control is on in test copies and does not ask first, so checks can drive the app with `"$NOTCH_FINDER_TEST_APP_BUNDLE/Contents/MacOS/NotchFinder" agent`.
 
 Run `./script/build_and_run.sh --verify` to check that a test copy launches and then close it automatically.
 
