@@ -93,6 +93,7 @@ final class ClipboardHistory {
 
     private static let preferenceKey = "recordsClipboardHistory"
     private static let retentionKey = "clipboardHistoryRetentionDays"
+    private static let entryLimitKey = "clipboardHistoryEntryLimit"
     private static let excludedAppsKey = "clipboardExcludedApps"
     private static let ignoredTypes: Set<String> = [
         "org.nspasteboard.ConcealedType",
@@ -108,6 +109,14 @@ final class ClipboardHistory {
         didSet {
             guard retention != oldValue else { return }
             defaults.set(retention.rawValue, forKey: Self.retentionKey)
+            expireEntries()
+        }
+    }
+    /// The most items kept, pinned ones included. Lowering it drops the oldest unpinned items.
+    var entryLimit: Int {
+        didSet {
+            guard entryLimit != oldValue else { return }
+            defaults.set(entryLimit, forKey: Self.entryLimitKey)
             expireEntries()
         }
     }
@@ -136,6 +145,8 @@ final class ClipboardHistory {
         excludedApps = defaults.stringArray(forKey: Self.excludedAppsKey) ?? []
         store = ClipboardHistoryStore(url: storageURL)
         retention = ClipboardRetention(rawValue: defaults.integer(forKey: Self.retentionKey)) ?? .week
+        let limit = defaults.integer(forKey: Self.entryLimitKey)
+        entryLimit = ClipboardHistoryStore.entryLimits.contains(limit) ? limit : ClipboardHistoryStore.defaultEntryLimit
         do {
             let loaded = try store.load()
             entries = loaded.entries
@@ -206,7 +217,7 @@ final class ClipboardHistory {
             }
             let pins = entries.filter(\.isPinned)
             let usedBytes = pins.reduce(0) { $0 + $1.contents.byteCount }
-            return pins.count < ClipboardHistoryStore.maxEntries && bytes <= ClipboardHistoryStore.maxPayloadBytes - usedBytes
+            return pins.count < entryLimit && bytes <= ClipboardHistoryStore.maxPayloadBytes - usedBytes
                 ? .available : .atCapacity
         }
     }
@@ -352,7 +363,7 @@ final class ClipboardHistory {
     private func retainedEntries() -> [Entry] {
         let cutoff = Date.now.addingTimeInterval(-retention.interval)
         var remainingBytes = ClipboardHistoryStore.maxPayloadBytes
-        var remainingCount = ClipboardHistoryStore.maxEntries
+        var remainingCount = entryLimit
         var keptIDs: Set<UUID> = []
         for entry in entries where entry.isPinned && entry.contents != .empty {
             guard remainingCount > 0, entry.contents.byteCount <= remainingBytes else { continue }

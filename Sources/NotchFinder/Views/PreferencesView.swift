@@ -331,6 +331,11 @@ struct PreferencesView: View {
                         Text(period.title).tag(period)
                     }
                 }
+                Picker(L10n.text("項目上限"), selection: $clipboardHistory.entryLimit) {
+                    ForEach(ClipboardHistoryStore.entryLimits, id: \.self) { limit in
+                        Text(limit.formatted(.number.locale(L10n.locale))).tag(limit)
+                    }
+                }
                 Text(L10n.text("歷史只儲存在這台 Mac，從該項目上次複製時起算。"))
                     .font(.caption)
                     .foregroundStyle(.secondary)

@@ -16,7 +16,7 @@ struct ClipboardContentsView: View {
 
         func includes(_ contents: ClipboardContents) -> Bool {
             switch (self, contents) {
-            case (.all, _), (.text, .text), (.images, .image), (.files, .files): true
+            case (.all, _), (.text, .text), (.text, .richText), (.images, .image), (.files, .files): true
             default: false
             }
         }
@@ -384,6 +384,7 @@ private struct ClipboardItemPreview: View {
     let textSize: CGFloat
     let paneWidth: CGFloat
     @State private var dimensions: String?
+    @State private var styled: (id: ClipboardHistory.Row.ID, text: AttributedString)?
     private let contentPadding: CGFloat = 12
 
     var body: some View {
@@ -399,6 +400,9 @@ private struct ClipboardItemPreview: View {
                         switch row.contents {
                         case .text:
                             info(L10n.text("種類"), L10n.text("文字"))
+                            info(L10n.text("大小"), size)
+                        case .richText:
+                            info(L10n.text("種類"), L10n.text("格式化文字"))
                             info(L10n.text("大小"), size)
                         case .image:
                             info(L10n.text("種類"), L10n.text("圖片"))
@@ -420,6 +424,14 @@ private struct ClipboardItemPreview: View {
             .padding(contentPadding)
         }
         .task(id: row.id) {
+            if case .richText(_, let formats) = row.contents, let rtf = formats.rtf {
+                let id = row.id, size = textSize
+                let text = await Task.detached(priority: .userInitiated) {
+                    ClipboardStyledText.sanitized(rtf: rtf, limit: 20_000)
+                        .map { ClipboardStyledText.attributed($0, baseSize: size) }
+                }.value
+                if !Task.isCancelled, let text { styled = (id, text) }
+            }
             guard case .image(_, let data) = row.contents else { return }
             let size = await ClipboardImage.shared.dimensions(data, id: row.id)
             if !Task.isCancelled { dimensions = size }
@@ -429,6 +441,12 @@ private struct ClipboardItemPreview: View {
     @ViewBuilder
     private var preview: some View {
         switch row.contents {
+        case .richText(let text, _):
+            Group {
+                if let styled, styled.id == row.id { Text(styled.text) } else { Text(String(text.prefix(20_000))) }
+            }
+            .textSelection(.enabled)
+            .frame(maxWidth: .infinity, alignment: .leading)
         case .text(let text):
             Text(String(text.prefix(20_000)))
                 .textSelection(.enabled)
@@ -564,5 +582,39 @@ actor ClipboardImage {
 
     private func source(_ data: Data) -> CGImageSource? {
         CGImageSourceCreateWithData(data as CFData, [kCGImageSourceShouldCache: false] as CFDictionary)
+    }
+}
+
+/// Turns copied RTF into text the preview can show on the panel's own background.
+enum ClipboardStyledText {
+    /// Keeps fonts, underlines, strikethroughs and links. Source colours are dropped
+    /// because they assume the copying app's background.
+    static func sanitized(rtf: Data, limit: Int) -> NSAttributedString? {
+        guard let source = NSAttributedString(rtf: rtf, documentAttributes: nil), source.length > 0 else { return nil }
+        let range = (source.string as NSString).rangeOfComposedCharacterSequences(
+            for: NSRange(location: 0, length: min(limit, source.length)))
+        let text = NSMutableAttributedString(attributedString: source.attributedSubstring(from: range))
+        let kept: Set<NSAttributedString.Key> = [.font, .underlineStyle, .strikethroughStyle, .link]
+        text.enumerateAttributes(in: NSRange(location: 0, length: text.length)) { attributes, range, _ in
+            for key in attributes.keys where !kept.contains(key) { text.removeAttribute(key, range: range) }
+        }
+        return text
+    }
+
+    /// Fonts keep their family and traits, sized relative to a 12 pt body in the source.
+    static func attributed(_ text: NSAttributedString, baseSize: CGFloat) -> AttributedString {
+        var result = AttributedString()
+        text.enumerateAttributes(in: NSRange(location: 0, length: text.length)) { attributes, range, _ in
+            var run = AttributedString((text.string as NSString).substring(with: range))
+            if let font = attributes[.font] as? NSFont {
+                let size = min(max(font.pointSize / 12, 0.75), 3) * baseSize
+                run.font = Font(NSFont(descriptor: font.fontDescriptor, size: size) ?? font)
+            }
+            if let style = attributes[.underlineStyle] as? Int, style != 0 { run.underlineStyle = .single }
+            if let style = attributes[.strikethroughStyle] as? Int, style != 0 { run.strikethroughStyle = .single }
+            if let link = attributes[.link] as? URL { run.link = link }
+            result += run
+        }
+        return result
     }
 }
