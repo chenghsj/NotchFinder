@@ -375,6 +375,10 @@ enum LocalFileOperations {
             }
         }
 
+        DiskImageInstall.ejectDisks(ofImages: requests.flatMap { request in
+            request.items.map { request.directory.appendingPathComponent($0.name, isDirectory: false) }
+        })
+
         var errors: [String] = []
         var recovery: TrashRemovalRequest?
         for request in requests {
@@ -406,7 +410,9 @@ enum LocalFileOperations {
     }
 
     static func trash(_ items: [URL]) throws -> [FileReversal] {
-        try perform(topLevelSources(items), verb: L10n.text("移到垃圾桶")) { try .trash($0) }
+        let sources = topLevelSources(items)
+        DiskImageInstall.ejectDisks(ofImages: sources)
+        return try perform(sources, verb: L10n.text("移到垃圾桶")) { try .trash($0) }
     }
 
     static func emptyTrash(at directory: URL, retrying request: TrashRemovalRequest? = nil,

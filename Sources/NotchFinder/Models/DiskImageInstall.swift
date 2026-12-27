@@ -128,6 +128,20 @@ enum DiskImageInstall {
         return true
     }
 
+    private static let imageExtensions: Set<String> = ["dmg", "sparseimage", "sparsebundle", "iso", "cdr"]
+
+    // A disk whose image file is gone would stay in the sidebar. A disk in use stays mounted.
+    static func ejectDisks(ofImages files: [URL]) {
+        let images = files.filter { imageExtensions.contains($0.pathExtension.lowercased()) }
+        guard !images.isEmpty, let data = try? imageInfo() else { return }
+        for image in images {
+            let devices = Set((try? mountedRecords(for: image, in: data))?.compactMap(\.backingDevice) ?? [])
+            for device in devices {
+                _ = try? runDiskCommand("/usr/sbin/diskutil", ["eject", device], failure: "")
+            }
+        }
+    }
+
     static func mountedImage(at volume: URL, in data: Data, dmgOnly: Bool = true) throws -> Image? {
         let info = try PropertyListDecoder().decode(ImageInfo.self, from: data)
         let expectedVolume = volume.resolvingSymlinksInPath().path
