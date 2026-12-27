@@ -102,8 +102,9 @@ struct FileList: View {
             !browser.filter.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
         let sort = FileTableState.Sort(preferred: settings.fileSort, foldersFirst: settings.foldersFirst,
                                        columns: browser.tableSortOrder)
-        let tableID = tableState.id(for: sort, count: listing.entries.count)
-        let position = tableState.position(beforeReplacingWith: tableID)
+        let destination = browser.destination
+        let tableID = tableState.id(for: sort, count: listing.entries.count, in: destination)
+        let position = tableState.position(beforeReplacingWith: tableID, in: destination)
         let date: (title: String, key: KeyPath<FileEntry, Date>, showsTime: Bool) = if browser.showsRecentItems {
             (L10n.text("上次使用日期"), \.lastUsed, true)
         } else if grouped {
@@ -112,7 +113,6 @@ struct FileList: View {
             (L10n.text("修改日期"), \.modified, false)
         }
         let selection = Binding(get: { browser.selection }, set: browser.selectItems)
-        let destination = browser.destination
         // AppKit also updates column widths when the viewport resizes. Keep those defaults shared
         // until the user interacts with this destination's header.
         let columns = Binding {
@@ -177,6 +177,7 @@ struct FileList: View {
         // Reordering thousands of native rows individually can stall the main thread.
         .id(tableID)
         .overlay(NativeFileListLayout(fillsTableWidth: !grouped, state: tableState, tableID: tableID,
+                                      destination: destination, count: listing.entries.count,
                                       sort: sort, position: position, reveal: browser.selectionRevealGeneration,
                                       browser: browser))
         .id(filtersLargeFolder)
@@ -268,20 +269,45 @@ private final class FileTableState {
         let focused: Bool
     }
 
+    /// Changing this many native rows one by one can stall the main thread.
+    private static let largeTable = 4_096
+
     weak var table: NSTableView?
+    var destination: FileBrowser.Destination?
+    /// The rows the table was last given.
+    var count = 0
     var sort: Sort?
     var tableID = 0
     var revealed = 0
 
     // Growing, expanding or filtering across the threshold must not reset the table.
-    func id(for next: Sort, count: Int) -> Int {
-        guard count >= 4_096, let sort, next != sort else { return tableID }
+    func id(for next: Sort, count: Int, in destination: FileBrowser.Destination) -> Int {
+        guard destination == self.destination else {
+            // Another folder reuses the table, unless the table would first have to drop that many rows.
+            return self.count >= Self.largeTable ? tableID &+ 1 : tableID
+        }
+        guard count >= Self.largeTable, let sort, next != sort else { return tableID }
         return tableID &+ 1
     }
 
-    func position(beforeReplacingWith next: Int) -> Position? {
-        guard next != tableID, let table, let clip = table.enclosingScrollView?.contentView else { return nil }
+    func position(beforeReplacingWith next: Int, in destination: FileBrowser.Destination) -> Position? {
+        guard destination == self.destination, next != tableID,
+              let table, let clip = table.enclosingScrollView?.contentView else { return nil }
         return Position(origin: clip.bounds.origin, focused: table.window?.firstResponder === table)
+    }
+
+    /// Records what the table lists. A table kept for another folder starts over like a new one.
+    func update(for destination: FileBrowser.Destination, sort: Sort, tableID: Int, count: Int) {
+        defer { self.count = count }
+        guard destination != self.destination else { return }
+        if self.destination != nil, tableID == self.tableID, let table {
+            if table.numberOfRows > 0 { table.scrollRowToVisible(0) }
+            if let window = table.window, window.firstResponder === table { window.makeFirstResponder(nil) }
+        }
+        self.destination = destination
+        self.sort = sort
+        self.tableID = tableID
+        revealed = 0
     }
 }
 
@@ -289,6 +315,8 @@ private struct NativeFileListLayout: NSViewRepresentable {
     let fillsTableWidth: Bool
     let state: FileTableState
     let tableID: Int
+    let destination: FileBrowser.Destination
+    let count: Int
     let sort: FileTableState.Sort
     let position: FileTableState.Position?
     let reveal: Int
@@ -299,6 +327,7 @@ private struct NativeFileListLayout: NSViewRepresentable {
     }
 
     func updateNSView(_ view: Anchor, context: Context) {
+        state.update(for: destination, sort: sort, tableID: tableID, count: count)
         view.layoutInfo = self
         view.updateListLayout()
     }

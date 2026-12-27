@@ -222,7 +222,8 @@ struct BrowserPanel: View {
                  releaseSearchFocus: { browser.search.isFocused = false }, onFileDragEnded: onFileDragEnded,
                  columnCustomization: settings.fileListColumnStorage(for: browser.destination))
             .defaultAppStorage(settings.defaults)
-            .id(browser.destination)
+            // Building the list's native table is slow, so the list keeps it for the next folder.
+            .id(listing.displayMode == .list ? nil : browser.destination)
             .id(tabs.active.id)
             .frame(maxWidth: .infinity, maxHeight: .infinity)
             .background(preset.contentColor)
