@@ -246,6 +246,7 @@ final class FileBrowser {
     @ObservationIgnored private var subfolderSearch: (query: String, folder: URL, hidden: Bool)?
     @ObservationIgnored private var subfolderTask: Task<Void, Never>?
     var searchesSubfolders: Bool { settings.searchesSubfolders }
+    var terminalApp: String { settings.terminalApp }
     deinit {
         filterTask?.cancel()
         subfolderTask?.cancel()

@@ -296,6 +296,19 @@ struct PreferencesView: View {
                     }
                 }
             }
+            Section(L10n.text("終端機")) {
+                LabeledContent(L10n.text("在終端機開啟時使用")) {
+                    HStack {
+                        let app = NSWorkspace.shared.urlForApplication(withBundleIdentifier: settings.terminalApp)
+                        Text(app.map { FileManager.default.displayName(atPath: $0.path) } ?? settings.terminalApp)
+                            .lineLimit(1)
+                        Button(L10n.text("選擇…"), action: chooseTerminalApp)
+                        if settings.terminalApp != NotchSettings.systemTerminal {
+                            Button(L10n.text("還原")) { settings.terminalApp = NotchSettings.systemTerminal }
+                        }
+                    }
+                }
+            }
             Section(L10n.text("權限")) {
                 LabeledContent(L10n.text("完全取用磁碟")) {
                     Button(L10n.text("打開系統設定…"), action: FileAccess.openSystemSettings)
@@ -376,6 +389,23 @@ struct PreferencesView: View {
             }
         }
         .formStyle(.grouped)
+    }
+
+    private func chooseTerminalApp() {
+        let panel = NSOpenPanel()
+        panel.allowedContentTypes = [.application]
+        panel.canChooseDirectories = false
+        panel.directoryURL = DiskImageInstall.applicationsDirectory
+        panel.prompt = L10n.text("選擇")
+        let completion: (NSApplication.ModalResponse) -> Void = { response in
+            guard response == .OK, let identifier = panel.url.flatMap(Bundle.init(url:))?.bundleIdentifier else { return }
+            settings.terminalApp = identifier
+        }
+        if let window = NSApp.keyWindow {
+            panel.beginSheetModal(for: window, completionHandler: completion)
+        } else {
+            panel.begin(completionHandler: completion)
+        }
     }
 
     private func chooseExcludedClipboardApp() {

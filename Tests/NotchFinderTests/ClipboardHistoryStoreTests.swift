@@ -56,6 +56,31 @@ extension AppKitTests.ClipboardHistoryStoreTests {
         #expect(history.entries.map(\.contents) == [expected, .text("Plain")])
     }
 
+    @Test func aCopyMadeJustBeforeLeavingAnExcludedAppIsNotRecorded() throws {
+        let fixture = try Fixture()
+        defer { fixture.cleanUp() }
+        let board = NSPasteboard.withUniqueName()
+        defer { board.releaseGlobally() }
+        var frontmost: String? = "com.example.passwords"
+        let history = ClipboardHistory(pasteboard: board, defaults: fixture.defaults, storageURL: fixture.archive,
+                                       frontmostApp: { frontmost })
+        history.setExcluded(true, app: "com.example.passwords")
+        history.setPreviewVisible(true)
+        history.setRecording(true)
+        defer { history.setRecording(false); history.setPreviewVisible(false) }
+
+        // The copy and the switch to another app both happen before the next sample.
+        try #require(ClipboardContents.text("secret").write(to: board))
+        frontmost = "com.example.editor"
+        history.sample(allowPrompt: true)
+        history.sample(allowPrompt: true)
+        #expect(history.entries.isEmpty && history.timeline.rows.isEmpty)
+
+        try #require(ClipboardContents.text("public").write(to: board))
+        history.sample(allowPrompt: true)
+        #expect(history.entries.map(\.contents) == [.text("public")])
+    }
+
     @Test func entryLimitIsAdjustablePersistsAndTrimsTheOldestUnpinnedItems() throws {
         let fixture = try Fixture()
         defer { fixture.cleanUp() }

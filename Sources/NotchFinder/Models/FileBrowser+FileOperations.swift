@@ -304,7 +304,10 @@ extension FileBrowser {
     func openInTerminal(_ items: Set<URL>) {
         let folders = terminalFolders(for: items)
         guard !folders.isEmpty else { return }
-        guard let terminal = NSWorkspace.shared.urlForApplication(withBundleIdentifier: "com.apple.Terminal") else {
+        // A chosen terminal that was since removed falls back to the system one.
+        let workspace = NSWorkspace.shared
+        guard let terminal = workspace.urlForApplication(withBundleIdentifier: terminalApp)
+            ?? workspace.urlForApplication(withBundleIdentifier: NotchSettings.systemTerminal) else {
             showOperationMessage(L10n.text("找不到「終端機」"))
             return
         }

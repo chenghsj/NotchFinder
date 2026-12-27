@@ -125,6 +125,8 @@ final class ClipboardHistory {
     private var currentSnapshot: ClipboardSnapshot?
     @ObservationIgnored private var excludedChangeCount: Int?
     @ObservationIgnored private let frontmostApp: () -> String?
+    /// The frontmost app at the previous sample, so a copy made just before an app switch is still attributed to it.
+    @ObservationIgnored private var previousFrontmostApp: String?
     @ObservationIgnored private var recordedChangeCount: Int?
     @ObservationIgnored private var suppressedPreviewChangeCount: Int?
     @ObservationIgnored private let pasteboard: NSPasteboard
@@ -320,10 +322,13 @@ final class ClipboardHistory {
             suppressedPreviewChangeCount = nil
         }
         let needsRecording = isRecording && count != recordedChangeCount
-        // While recording, a new copy is seen within one timer interval, so the frontmost app made it.
-        if needsRecording, !excludedApps.isEmpty, let app = frontmostApp(), excludedApps.contains(app) {
+        // While recording, a new copy is seen within one timer interval, so it was made by the app that is
+        // frontmost now or by the one that was frontmost at the previous sample.
+        let app = isRecording && !excludedApps.isEmpty ? frontmostApp() : nil
+        if needsRecording, [app, previousFrontmostApp].contains(where: { $0.map(excludedApps.contains) == true }) {
             excludedChangeCount = count
         }
+        previousFrontmostApp = app
         let needsPreview = isPreviewVisible && count != suppressedPreviewChangeCount
             && (forcePreview || count != currentSnapshot?.changeCount)
         guard needsRecording || needsPreview else { return }
