@@ -102,6 +102,39 @@ extension AppKitTests.ClipboardHistoryStoreTests {
         #expect(ClipboardStyledText.sanitized(rtf: Data("not rtf".utf8), limit: 7) == nil)
     }
 
+    @Test func textCopiedWithAnImageKeepsBothThroughHistoryAndRestore() throws {
+        let fixture = try Fixture()
+        defer { fixture.cleanUp() }
+        let board = NSPasteboard.withUniqueName()
+        defer { board.releaseGlobally() }
+        let image = Data(repeating: 0xAB, count: 4_096)
+        board.clearContents()
+        try #require(board.setData(image, forType: .png))
+        try #require(board.setString("https://example.com/cat.png", forType: .string))
+        let expected = ClipboardContents.richText("https://example.com/cat.png",
+                                                  .init(imageType: NSPasteboard.PasteboardType.png.rawValue, image: image))
+        #expect(ClipboardContents.read(from: board) == expected)
+        #expect(expected.imageData == image && expected.byteCount == 27 + image.count)
+
+        let history = ClipboardHistory(pasteboard: board, defaults: fixture.defaults, storageURL: fixture.archive)
+        history.setRecording(true)
+        defer { history.setRecording(false) }
+        try #require(ClipboardContents.text("Plain").write(to: board))
+        history.sample(allowPrompt: true)
+        history.finishSaving()
+        #expect(try ClipboardHistoryStore(url: fixture.archive).load().entries.map(\.contents) == [.text("Plain"), expected])
+
+        let row = try #require(history.timeline.rows.first { $0.contents == expected })
+        #expect(history.restore(row) != nil)
+        #expect(board.data(forType: .png) == image)
+        #expect(board.string(forType: .string) == "https://example.com/cat.png")
+
+        board.clearContents()
+        try #require(board.setData(Data(repeating: 0, count: ClipboardTextFormats.maxImageBytes + 1), forType: .png))
+        try #require(board.setString("Too big", forType: .string))
+        #expect(ClipboardContents.read(from: board) == .text("Too big"))
+    }
+
     @Test func oversizedStyledRepresentationsFallBackToPlainText() throws {
         let board = NSPasteboard.withUniqueName()
         defer { board.releaseGlobally() }

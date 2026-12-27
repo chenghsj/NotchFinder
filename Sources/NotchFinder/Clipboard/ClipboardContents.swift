@@ -7,16 +7,21 @@ struct ClipboardSnapshot: Sendable {
     let copiedAt = Date.now
 }
 
-/// The styled representations an app offered next to a copied string.
+/// The styled representations and the image an app offered next to a copied string.
 struct ClipboardTextFormats: Codable, Equatable, Sendable {
     /// Larger representations are dropped so one styled copy cannot crowd out the history.
     static let maxBytes = 4 * 1024 * 1024
 
+    /// An image may take up to half the history before it is dropped.
+    static let maxImageBytes = ClipboardHistoryStore.maxPayloadBytes / 2
+
     var rtf: Data?
     var html: Data?
+    var imageType: String?
+    var image: Data?
 
-    var isEmpty: Bool { rtf == nil && html == nil }
-    var byteCount: Int { (rtf?.count ?? 0) + (html?.count ?? 0) }
+    var isEmpty: Bool { rtf == nil && html == nil && image == nil }
+    var byteCount: Int { (rtf?.count ?? 0) + (html?.count ?? 0) + (image?.count ?? 0) }
 
     @MainActor
     init(from pasteboard: NSPasteboard, types: [NSPasteboard.PasteboardType]) {
@@ -27,21 +32,37 @@ struct ClipboardTextFormats: Codable, Equatable, Sendable {
         }
         rtf = data(.rtf)
         html = data(.html)
+        if let type = ClipboardContents.imageType(in: types), let data = pasteboard.data(forType: type),
+           !data.isEmpty, data.count <= Self.maxImageBytes {
+            imageType = type.rawValue
+            image = data
+        }
     }
 
-    init(rtf: Data? = nil, html: Data? = nil) {
+    init(rtf: Data? = nil, html: Data? = nil, imageType: String? = nil, image: Data? = nil) {
         self.rtf = rtf
         self.html = html
+        self.imageType = image == nil ? nil : imageType
+        self.image = imageType == nil ? nil : image
     }
 }
 
 enum ClipboardContents: Codable, Equatable, Sendable {
     case files([URL])
     case text(String)
-    /// Text copied with its RTF or HTML, so pasting it back keeps the formatting.
+    /// Text copied with its RTF, HTML or image, so pasting it back offers what the source app did.
     case richText(String, ClipboardTextFormats)
     case image(type: String, data: Data)
     case empty
+
+    /// The image to show for this item: its own, or the one copied beside its text.
+    var imageData: Data? {
+        switch self {
+        case .image(_, let data): data
+        case .richText(_, let formats): formats.image
+        case .files, .text, .empty: nil
+        }
+    }
 
     var hasFiles: Bool {
         if case .files = self { return true }
@@ -66,7 +87,7 @@ enum ClipboardContents: Codable, Equatable, Sendable {
         switch self {
         case .files: "doc.on.doc"
         case .text: "doc.text"
-        case .richText: "doc.richtext"
+        case .richText(_, let formats): formats.image == nil ? "doc.richtext" : "photo.on.rectangle"
         case .image: "photo"
         case .empty: "clipboard"
         }
@@ -102,8 +123,7 @@ enum ClipboardContents: Codable, Equatable, Sendable {
             let formats = ClipboardTextFormats(from: pasteboard, types: types)
             return formats.isEmpty ? .text(text) : .richText(text, formats)
         }
-        let images = [.png, .tiff] + types.filter { UTType($0.rawValue)?.conforms(to: .image) == true }
-        if let type = images.first(where: types.contains), let data = pasteboard.data(forType: type) {
+        if let type = imageType(in: types), let data = pasteboard.data(forType: type) {
             return .image(type: type.rawValue, data: data)
         }
         if allowImageFallback, let tiff = NSImage(pasteboard: pasteboard)?.tiffRepresentation {
@@ -113,6 +133,12 @@ enum ClipboardContents: Codable, Equatable, Sendable {
             return .image(type: NSPasteboard.PasteboardType.tiff.rawValue, data: tiff)
         }
         return .empty
+    }
+
+    /// PNG and TIFF are preferred over an app's other image types.
+    static func imageType(in types: [NSPasteboard.PasteboardType]) -> NSPasteboard.PasteboardType? {
+        let images = [.png, .tiff] + types.filter { UTType($0.rawValue)?.conforms(to: .image) == true }
+        return images.first(where: types.contains)
     }
 
     @MainActor
@@ -132,6 +158,7 @@ enum ClipboardContents: Codable, Equatable, Sendable {
             // Styled types go first: apps paste the richest type they understand.
             if let rtf = formats.rtf { pasteboard.setData(rtf, forType: .rtf) }
             if let html = formats.html { pasteboard.setData(html, forType: .html) }
+            if let type = formats.imageType, let image = formats.image { pasteboard.setData(image, forType: .init(type)) }
             return pasteboard.setString(text, forType: .string)
         case .image(let type, let data): return pasteboard.setData(data, forType: .init(type))
         case .empty: return false

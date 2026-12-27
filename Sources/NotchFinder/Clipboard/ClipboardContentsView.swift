@@ -16,7 +16,8 @@ struct ClipboardContentsView: View {
 
         func includes(_ contents: ClipboardContents) -> Bool {
             switch (self, contents) {
-            case (.all, _), (.text, .text), (.text, .richText), (.images, .image), (.files, .files): true
+            case (.all, _), (.text, .text), (.text, .richText), (.files, .files): true
+            case (.images, _): contents.imageData != nil
             default: false
             }
         }
@@ -229,7 +230,7 @@ struct ClipboardContentsView: View {
         let icon = Image(systemName: row.contents.symbol)
             .font(.system(size: interfaceSize.row.icon))
             .foregroundStyle(.secondary)
-        if case .image(_, let data) = row.contents {
+        if let data = row.contents.imageData {
             ClipboardThumbnail(data: data, id: row.id, maxPixels: Int(thumbnailSide * 2)) { image in
                 Image(decorative: image, scale: 2)
                     .resizable()
@@ -401,8 +402,9 @@ private struct ClipboardItemPreview: View {
                         case .text:
                             info(L10n.text("種類"), L10n.text("文字"))
                             info(L10n.text("大小"), size)
-                        case .richText:
-                            info(L10n.text("種類"), L10n.text("格式化文字"))
+                        case .richText(_, let formats):
+                            info(L10n.text("種類"), L10n.text(formats.image == nil ? "格式化文字" : "文字與圖片"))
+                            if let dimensions { info(L10n.text("尺寸"), dimensions) }
                             info(L10n.text("大小"), size)
                         case .image:
                             info(L10n.text("種類"), L10n.text("圖片"))
@@ -432,7 +434,7 @@ private struct ClipboardItemPreview: View {
                 }.value
                 if !Task.isCancelled, let text { styled = (id, text) }
             }
-            guard case .image(_, let data) = row.contents else { return }
+            guard let data = row.contents.imageData else { return dimensions = nil }
             let size = await ClipboardImage.shared.dimensions(data, id: row.id)
             if !Task.isCancelled { dimensions = size }
         }
@@ -441,12 +443,13 @@ private struct ClipboardItemPreview: View {
     @ViewBuilder
     private var preview: some View {
         switch row.contents {
-        case .richText(let text, _):
+        case .richText(let text, let formats):
             Group {
                 if let styled, styled.id == row.id { Text(styled.text) } else { Text(String(text.prefix(20_000))) }
             }
             .textSelection(.enabled)
             .frame(maxWidth: .infinity, alignment: .leading)
+            if let image = formats.image { imagePreview(image) }
         case .text(let text):
             Text(String(text.prefix(20_000)))
                 .textSelection(.enabled)
@@ -462,6 +465,13 @@ private struct ClipboardItemPreview: View {
                 }
             }
         case .image(_, let data):
+            imagePreview(data)
+        case .empty:
+            EmptyView()
+        }
+    }
+
+    private func imagePreview(_ data: Data) -> some View {
             ClipboardThumbnail(data: data, id: row.id, maxPixels: 1000) { image in
                 // A legacy scrollbar narrows the image. Reserve its height using the full pane
                 // so showing the scrollbar cannot shrink the document enough to hide it again.
@@ -481,9 +491,6 @@ private struct ClipboardItemPreview: View {
                     ProgressView().accessibilityLabel(L10n.text("載入中…"))
                 }
             }
-        case .empty:
-            EmptyView()
-        }
     }
 
     private var size: String {
