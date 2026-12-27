@@ -135,6 +135,32 @@ extension AppKitTests.ClipboardHistoryStoreTests {
         #expect(ClipboardContents.read(from: board) == .text("Too big"))
     }
 
+    @Test func htmlPreviewKeepsStructureAndStylesWithoutLoadingAnything() throws {
+        let html = """
+        <meta charset='utf-8'><p>Hello <b>bold</b> and
+          <span style="font-weight: 700; font-style: italic">both</span></p>
+        <p><a href="https://example.com/page">link</a><img src="https://tracker.example/pixel.png">
+        <script>alert(1)</script><a href="file:///etc/passwd">local</a></p>
+        <ul><li>中文 <s>gone</s></li></ul><b style="font-weight:normal">plain</b>
+        """
+        let preview = try #require(ClipboardStyledText.styled(html: Data(html.utf8), limit: 20_000))
+        #expect(preview.string == "Hello bold and both\nlink local\n• 中文 gone\nplain")
+        func attributes(of word: String) -> [NSAttributedString.Key: Any] {
+            preview.attributes(at: (preview.string as NSString).range(of: word).location, effectiveRange: nil)
+        }
+        func traits(of word: String) -> NSFontDescriptor.SymbolicTraits {
+            (attributes(of: word)[.font] as? NSFont)?.fontDescriptor.symbolicTraits ?? []
+        }
+        #expect(traits(of: "bold").contains(.bold) && !traits(of: "Hello").contains(.bold))
+        #expect(traits(of: "both").isSuperset(of: [.bold, .italic]))
+        #expect(!traits(of: "plain").contains(.bold))
+        #expect(attributes(of: "link")[.link] as? URL == URL(string: "https://example.com/page"))
+        #expect(attributes(of: "local")[.link] == nil)
+        #expect(attributes(of: "gone")[.strikethroughStyle] != nil)
+        #expect(ClipboardStyledText.styled(html: Data(html.utf8), limit: 9)?.string == "Hello bol")
+        #expect(ClipboardStyledText.styled(html: Data("<img src='https://example.com/a.png'>".utf8), limit: 100) == nil)
+    }
+
     @Test func oversizedStyledRepresentationsFallBackToPlainText() throws {
         let board = NSPasteboard.withUniqueName()
         defer { board.releaseGlobally() }

@@ -426,11 +426,12 @@ private struct ClipboardItemPreview: View {
             .padding(contentPadding)
         }
         .task(id: row.id) {
-            if case .richText(_, let formats) = row.contents, let rtf = formats.rtf {
+            if case .richText(_, let formats) = row.contents, formats.rtf != nil || formats.html != nil {
                 let id = row.id, size = textSize
                 let text = await Task.detached(priority: .userInitiated) {
-                    ClipboardStyledText.sanitized(rtf: rtf, limit: 20_000)
-                        .map { ClipboardStyledText.attributed($0, baseSize: size) }
+                    let styled = formats.rtf.flatMap { ClipboardStyledText.sanitized(rtf: $0, limit: 20_000) }
+                        ?? formats.html.flatMap { ClipboardStyledText.styled(html: $0, limit: 20_000) }
+                    return styled.map { ClipboardStyledText.attributed($0, baseSize: size) }
                 }.value
                 if !Task.isCancelled, let text { styled = (id, text) }
             }
@@ -592,8 +593,147 @@ actor ClipboardImage {
     }
 }
 
-/// Turns copied RTF into text the preview can show on the panel's own background.
+/// Turns copied RTF or HTML into text the preview can show on the panel's own background.
 enum ClipboardStyledText {
+    /// Reads HTML as a tree and keeps bold, italic, underline, strikethrough, monospace,
+    /// headings, links and line structure. Nothing is loaded: the system HTML importer
+    /// would fetch remote images, so it is not used.
+    static func styled(html: Data, limit: Int) -> NSAttributedString? {
+        guard let source = String(data: html, encoding: .utf8) ?? String(data: html, encoding: .utf16),
+              let document = try? XMLDocument(xmlString: source,
+                                              options: [.documentTidyHTML, .nodeLoadExternalEntitiesNever]),
+              let root = document.rootElement() else { return nil }
+        let builder = HTMLText(limit: limit)
+        builder.append(root, style: .init())
+        return builder.result
+    }
+
+    private struct HTMLStyle {
+        var bold = false, italic = false, underline = false, strikethrough = false
+        var monospaced = false, preformatted = false
+        var scale: CGFloat = 1
+        var link: URL?
+
+        var attributes: [NSAttributedString.Key: Any] {
+            let size = 12 * scale, weight: NSFont.Weight = bold ? .bold : .regular
+            var font = monospaced ? NSFont.monospacedSystemFont(ofSize: size, weight: weight)
+                : NSFont.systemFont(ofSize: size, weight: weight)
+            if italic {
+                let descriptor = font.fontDescriptor
+                font = NSFont(descriptor: descriptor.withSymbolicTraits(descriptor.symbolicTraits.union(.italic)),
+                              size: size) ?? font
+            }
+            var attributes: [NSAttributedString.Key: Any] = [.font: font]
+            if underline { attributes[.underlineStyle] = NSUnderlineStyle.single.rawValue }
+            if strikethrough { attributes[.strikethroughStyle] = NSUnderlineStyle.single.rawValue }
+            if let link { attributes[.link] = link }
+            return attributes
+        }
+
+        mutating func apply(css: String) {
+            for declaration in css.lowercased().split(separator: ";") {
+                let parts = declaration.split(separator: ":", maxSplits: 1).map { $0.trimmingCharacters(in: .whitespaces) }
+                guard parts.count == 2 else { continue }
+                let value = parts[1]
+                switch parts[0] {
+                case "font-weight": bold = value.hasPrefix("bold") || (Int(value) ?? 0) >= 600
+                case "font-style": italic = value.hasPrefix("italic") || value.hasPrefix("oblique")
+                case "text-decoration", "text-decoration-line":
+                    underline = underline || value.contains("underline")
+                    strikethrough = strikethrough || value.contains("line-through")
+                case "white-space": preformatted = value.hasPrefix("pre")
+                default: break
+                }
+            }
+        }
+    }
+
+    private final class HTMLText {
+        private static let skipped: Set<String> = [
+            "head", "script", "style", "title", "meta", "link", "noscript", "template", "img", "svg", "object", "iframe"
+        ]
+        private static let blocks: Set<String> = [
+            "p", "div", "section", "article", "header", "footer", "ul", "ol", "li", "table", "tr", "blockquote", "pre",
+            "h1", "h2", "h3", "h4", "h5", "h6", "dl", "dt", "dd", "figure", "hr"
+        ]
+        private static let headingScales: [String: CGFloat] = ["h1": 1.6, "h2": 1.4, "h3": 1.2]
+
+        private let limit: Int
+        private let text = NSMutableAttributedString()
+        private var endsLine = true, endsWithSpace = false
+
+        init(limit: Int) { self.limit = limit }
+
+        var result: NSAttributedString? {
+            let string = text.string as NSString
+            var length = min(limit, string.length)
+            while length > 0, let scalar = Unicode.Scalar(string.character(at: length - 1)),
+                  CharacterSet.whitespacesAndNewlines.contains(scalar) { length -= 1 }
+            guard length > 0 else { return nil }
+            let range = string.rangeOfComposedCharacterSequences(for: NSRange(location: 0, length: length))
+            return text.attributedSubstring(from: range)
+        }
+
+        func append(_ node: XMLNode, style: HTMLStyle) {
+            guard text.length < limit else { return }
+            if node.kind == .text {
+                if let string = node.stringValue { add(string, style: style) }
+                return
+            }
+            guard let element = node as? XMLElement, let name = element.name?.lowercased(),
+                  !Self.skipped.contains(name) else { return }
+            if name == "br" { return add("\n", style: style, verbatim: true) }
+            var style = style
+            switch name {
+            case "b", "strong", "th": style.bold = true
+            case "i", "em", "cite", "var": style.italic = true
+            case "u", "ins": style.underline = true
+            case "s", "strike", "del": style.strikethrough = true
+            case "code", "kbd", "samp", "tt": style.monospaced = true
+            case "pre": (style.monospaced, style.preformatted) = (true, true)
+            case "h1", "h2", "h3", "h4", "h5", "h6": (style.bold, style.scale) = (true, Self.headingScales[name] ?? 1)
+            case "a":
+                if let href = element.attribute(forName: "href")?.stringValue, let url = URL(string: href),
+                   ["http", "https", "mailto"].contains(url.scheme?.lowercased() ?? "") { style.link = url }
+            default: break
+            }
+            if let css = element.attribute(forName: "style")?.stringValue { style.apply(css: css) }
+            let isBlock = Self.blocks.contains(name)
+            if isBlock { breakLine() }
+            if name == "li" { add("• ", style: style, verbatim: true) }
+            for child in element.children ?? [] { append(child, style: style) }
+            if name == "td" || name == "th" { add("\t", style: style, verbatim: true) }
+            if isBlock { breakLine() }
+        }
+
+        private func breakLine() {
+            guard !endsLine else { return }
+            // A space before a line end is never shown.
+            if endsWithSpace { text.deleteCharacters(in: NSRange(location: text.length - 1, length: 1)) }
+            text.append(NSAttributedString(string: "\n"))
+            (endsLine, endsWithSpace) = (true, false)
+        }
+
+        private func add(_ string: String, style: HTMLStyle, verbatim: Bool = false) {
+            var string = string
+            if !verbatim && !style.preformatted {
+                var collapsed = "", pendingSpace = false
+                for character in string {
+                    if character.isWhitespace { pendingSpace = true; continue }
+                    if pendingSpace { collapsed.append(" ") }
+                    pendingSpace = false
+                    collapsed.append(character)
+                }
+                if pendingSpace { collapsed.append(" ") }
+                if (endsLine || endsWithSpace), collapsed.hasPrefix(" ") { collapsed.removeFirst() }
+                string = collapsed
+            }
+            guard let last = string.last else { return }
+            text.append(NSAttributedString(string: string, attributes: style.attributes))
+            (endsLine, endsWithSpace) = (last.isNewline, last.isWhitespace && !last.isNewline)
+        }
+    }
+
     /// Keeps fonts, underlines, strikethroughs and links. Source colours are dropped
     /// because they assume the copying app's background.
     static func sanitized(rtf: Data, limit: Int) -> NSAttributedString? {
