@@ -430,6 +430,45 @@ extension AppKitTests.FinderFeaturesTests {
         #expect(greenRGB.g > greenRGB.r + 0.3 && greenRGB.g > greenRGB.b + 0.2)
     }
 
+    @Test func largeFoldersReadEveryKindOfTagInNameOrder() async throws {
+        let fixture = try FeatureTestWorkspace()
+        defer { fixture.cleanUp() }
+        let manager = FileManager.default
+        // Enough files to be read in more than one group of batches.
+        let names = (0..<4_200).map { String(format: "file %04d.txt", $0) }
+        for name in names {
+            #expect(manager.createFile(atPath: fixture.directory.appending(path: name).path, contents: nil))
+        }
+        func file(_ index: Int) -> URL { fixture.directory.appending(path: names[index]) }
+        try FinderTags.writeFileTags([FileTag(name: "Work", color: .blue), FileTag(name: "Later", color: .none)],
+                                     to: file(0))
+        try FinderTags.writeFileTags([FileTag(name: "Work", color: .blue)], to: file(4_199))
+        // The system reports a Finder label as a tag, even on a file with no tags of its own.
+        try (file(300) as NSURL).setResourceValue(NSNumber(value: FinderTagColor.red.rawValue), forKey: .labelNumberKey)
+        try manager.createSymbolicLink(at: fixture.directory.appending(path: "link.txt"), withDestinationURL: file(0))
+        try FinderTags.writeFileTags([FileTag(name: "Folder", color: .green)], to: fixture.createFolder("Tagged folder"))
+
+        let entries = try await FileBrowser.readContents(of: fixture.directory, includeHidden: false)
+
+        let order = entries.map(\.url.lastPathComponent)
+        #expect(order.count == names.count + 2)
+        #expect(order.first == "Tagged folder" && order.last == "link.txt"
+            && order.dropFirst().dropLast().elementsEqual(names))
+        var read: [String: [String]] = [:]
+        var system: [String: [String]] = [:]
+        for entry in entries {
+            let name = entry.url.lastPathComponent
+            if !entry.tags.isEmpty { read[name] = entry.tags.map(\.name) }
+            let tagNames = try? URL(fileURLWithPath: entry.url.path).resourceValues(forKeys: [.tagNamesKey]).tagNames
+            if let tagNames, !tagNames.isEmpty { system[name] = tagNames }
+        }
+        #expect(read == system)
+        #expect(read.keys.sorted() == ["Tagged folder", "file 0000.txt", "file 0300.txt", "file 4199.txt", "link.txt"])
+        #expect(read["link.txt"] == ["Work", "Later"])
+        #expect(entries.first { $0.url.lastPathComponent == names[0] }?.tags
+            == [FileTag(name: "Work", color: .blue), FileTag(name: "Later", color: .none)])
+    }
+
     @Test func mediaFilesGeneratePreviewThumbnailsAndFallbackGracefully() async throws {
         let fixture = try FeatureTestWorkspace()
         defer { fixture.cleanUp() }

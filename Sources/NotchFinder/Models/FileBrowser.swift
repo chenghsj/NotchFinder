@@ -1083,24 +1083,54 @@ final class FileBrowser {
         }
     }
 
+    // Tag names are read separately. Fetching them with the rest costs a lookup for every file.
     private nonisolated static let entryKeys: Set<URLResourceKey> = [
         .isDirectoryKey, .isPackageKey, .isRegularFileKey, .isSymbolicLinkKey, .isAliasFileKey, .hasHiddenExtensionKey,
-        .fileSizeKey, .contentModificationDateKey, .addedToDirectoryDateKey, .tagNamesKey
+        .fileSizeKey, .contentModificationDateKey, .addedToDirectoryDateKey
     ]
 
     private nonisolated static func read(_ folder: URL, includeHidden: Bool) throws -> [FileEntry] {
         let urls = try FileManager.default.contentsOfDirectory(
             at: folder, includingPropertiesForKeys: Array(entryKeys), options: includeHidden ? [] : [.skipsHiddenFiles]
         )
-        var fileKinds: [String: FileEntry.FileKind] = [:]
-        let files = try urls.map { url in
-            try Task.checkCancellation()
-            return readEntry(at: url, fileKinds: &fileKinds)
-        }
-        return files.sorted { first, second in
+        return try readEntries(at: urls).sorted { first, second in
             if first.isFolder != second.isFolder { return first.isFolder }
             return first.name.localizedStandardCompare(second.name) == .orderedAscending
         }
+    }
+
+    /// Reads the entries on every core, since each file costs a few system calls.
+    private nonisolated static func readEntries(at urls: [URL]) throws -> [FileEntry] {
+        let batch = 256
+        // Cancellation is only visible on this thread, so it is checked between groups of batches.
+        let group = batch * 16
+        var files: [FileEntry] = []
+        files.reserveCapacity(urls.count)
+        var fileKinds: [String: FileEntry.FileKind] = [:]
+        for groupStart in stride(from: 0, to: urls.count, by: group) {
+            try Task.checkCancellation()
+            let groupEnd = min(urls.count, groupStart + group)
+            let batches = (groupEnd - groupStart + batch - 1) / batch
+            let knownKinds = fileKinds
+            var parts = [(entries: [FileEntry], kinds: [String: FileEntry.FileKind])](
+                repeating: ([], [:]), count: batches
+            )
+            parts.withUnsafeMutableBufferPointer { parts in
+                // Each batch writes only its own element.
+                nonisolated(unsafe) let parts = parts
+                DispatchQueue.concurrentPerform(iterations: batches) { index in
+                    let start = groupStart + index * batch
+                    var kinds = knownKinds
+                    let entries = urls[start..<min(groupEnd, start + batch)].map { readEntry(at: $0, fileKinds: &kinds) }
+                    parts[index] = (entries, kinds)
+                }
+            }
+            for part in parts {
+                files.append(contentsOf: part.entries)
+                fileKinds.merge(part.kinds) { known, _ in known }
+            }
+        }
+        return files
     }
 
     nonisolated static func readEntry(at url: URL) -> FileEntry {
@@ -1138,7 +1168,7 @@ final class FileBrowser {
         } else {
             name = (try? url.resourceValues(forKeys: [.localizedNameKey]).localizedName) ?? filename
         }
-        let tagNames = values?.tagNames ?? []
+        let tagNames = FinderTags.tagNames(of: url, isSymbolicLink: values?.isSymbolicLink == true)
         let fileTags = tagNames.isEmpty ? [] : FinderTags.readFileTags(at: url, knownNames: tagNames)
         return FileEntry(
             url: url,
