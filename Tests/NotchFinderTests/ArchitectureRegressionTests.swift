@@ -2351,6 +2351,79 @@ extension AppKitTests.ArchitectureRegressionTests {
         #expect(window.firstResponder === sorted)
     }
 
+    @Test func selectingInALargeColumnDoesNotRevisitEveryRow() async throws {
+        let fixture = try TestWorkspace()
+        defer { fixture.cleanUp() }
+        let settings = NotchSettings(defaults: fixture.defaults)
+        let browser = try await sortedListFixture(fixture.directory, settings: settings, count: 6_000)
+        browser.setDisplayMode(.columns)
+        let files = browser.entries
+        func columns() -> some View {
+            FileList(browser: browser, settings: settings, listing: browser.listing,
+                     releaseSearchFocus: {}, onFileDragEnded: {},
+                     columnCustomization: settings.fileListColumnStorage(for: browser.destination))
+                .defaultAppStorage(fixture.defaults)
+        }
+        _ = NSApplication.shared
+        let window = NSWindow(contentRect: NSRect(x: 0, y: 0, width: 830, height: 430),
+                              styleMask: .borderless, backing: .buffered, defer: false)
+        let host = NSHostingView(rootView: columns())
+        window.contentView = host
+        func column() -> NSTableView? {
+            host.layoutSubtreeIfNeeded()
+            return window.table(at: NSPoint(x: 80, y: 215))
+        }
+        try await waitUntil { column()?.numberOfRows == files.count }
+        let clock = ContinuousClock()
+        let start = clock.now
+        for index in [3, 5, 7] {
+            browser.selectColumnItems([files[index].id], in: nil)
+            host.rootView = columns()
+            try await waitUntil { column()?.selectedRowIndexes == IndexSet(integer: index) }
+        }
+        // Each row once held the whole column, and every selection compared them all: seconds at this size.
+        #expect(clock.now - start < .seconds(2))
+    }
+
+    @Test func columnRowsAcceptDropsOnlyOnFolders() async throws {
+        let fixture = try TestWorkspace()
+        defer { fixture.cleanUp() }
+        let settings = NotchSettings(defaults: fixture.defaults)
+        let date = Date(timeIntervalSince1970: 0)
+        let entries = ["Folder", "a.txt", "b.txt"].map { name in
+            FileEntry(url: fixture.directory.appending(path: name), name: name, isFolder: name == "Folder",
+                      isSymbolicLink: false, fileKind: name == "Folder" ? .folder : .file, fileSize: 0,
+                      modified: date, added: date)
+        }
+        let source = BrowserContentRefresh.Source(read: { _, _ in entries },
+                                                  searchUpdates: BrowserContentRefresh.Source.live.searchUpdates)
+        let browser = FileBrowser(initialDirectory: fixture.directory, settings: settings, contentSource: source)
+        browser.reload()
+        try await waitUntil { !browser.isLoading }
+        browser.setDisplayMode(.columns)
+        _ = NSApplication.shared
+        let window = NSWindow(contentRect: NSRect(x: 0, y: 0, width: 830, height: 430),
+                              styleMask: .borderless, backing: .buffered, defer: false)
+        let host = NSHostingView(rootView: FileList(
+            browser: browser, settings: settings, listing: browser.listing, releaseSearchFocus: {}, onFileDragEnded: {},
+            columnCustomization: settings.fileListColumnStorage(for: browser.destination)
+        ).defaultAppStorage(fixture.defaults))
+        window.contentView = host
+        func views<V: NSView>(_ type: V.Type, in view: NSView) -> [V] {
+            (view as? V).map { [$0] } ?? [] + view.subviews.flatMap { views(type, in: $0) }
+        }
+        func rowFrames<V: NSView>(_ type: V.Type) -> [NSRect] {
+            host.layoutSubtreeIfNeeded()
+            return views(type, in: host).map { $0.convert($0.bounds, to: nil) }.sorted { $0.minY > $1.minY }
+        }
+        try await waitUntil { rowFrames(FileDragTarget.self).count == entries.count }
+        let dropRegions = views(FileDropRegion.Receiver.self, in: host).filter {
+            if case .item = $0.scope { true } else { false }
+        }
+        // The folder sorts first, and its whole row takes the drop.
+        #expect(dropRegions.map { $0.convert($0.bounds, to: nil) } == [rowFrames(FileDragTarget.self)[0]])
+    }
+
     @Test func wideListRestoresNarrowedColumnsAfterFolderNavigation() async throws {
         let fixture = try TestWorkspace()
         defer { fixture.cleanUp() }

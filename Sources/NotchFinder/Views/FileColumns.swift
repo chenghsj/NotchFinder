@@ -34,17 +34,22 @@ struct FileColumns: View {
             get: { column.selected(from: browser.selection) },
             set: { browser.selectColumnItems($0, in: column.id) }
         )
+        // SwiftUI walks every row of the column when the values this row builder holds change. Holding the
+        // column or this view would change them on every click, so it holds only what a row needs.
+        let folder = column.id
+        let revealedFolder = column.revealedFolder
+        let browser = browser
+        let settings = settings
+        let onFileDragEnded = onFileDragEnded
         return List(selection: selection) {
             ForEach(column.entries) { entry in
-                row(entry)
-                    .background(FileDragSource(entry: entry, browser: browser, scope: .column(column.id),
-                                               didEnd: onFileDragEnded,
-                                               selectOnPress: { browser.selectColumnItems([entry.id], in: column.id) }))
+                FileColumnRow(entry: entry, column: folder, browser: browser, settings: settings,
+                              onFileDragEnded: onFileDragEnded)
                     .tag(entry.id)
                     .itemProvider { NSItemProvider(object: entry.url as NSURL) }
                     .listRowSeparator(.hidden)
                     .listRowInsets(EdgeInsets(top: 0, leading: 8, bottom: 0, trailing: 8))
-                    .listRowBackground(Color.accentColor.opacity(column.revealedFolder == entry.id ? 0.13 : 0))
+                    .listRowBackground(Color.accentColor.opacity(revealedFolder == entry.id ? 0.13 : 0))
             }
         }
         .listStyle(.plain)
@@ -70,10 +75,21 @@ struct FileColumns: View {
             }
         }
     }
+}
 
-    private func row(_ entry: FileEntry) -> some View {
+/// One row of a column. The list compares every row with its last value whenever the column changes,
+/// so a row holds its own entry and never the column's. Its body stays a single view, which lets the
+/// list build rows only as they scroll into view.
+private struct FileColumnRow: View {
+    let entry: FileEntry
+    let column: URL?
+    let browser: FileBrowser
+    let settings: NotchSettings
+    let onFileDragEnded: () -> Void
+
+    var body: some View {
         let size = settings.interfaceSize
-        return HStack(spacing: 6) {
+        HStack(spacing: 6) {
             BrowserFileIcon(entry: entry, side: size.row.icon, loadsFileIcon: browser.fileIconsEnabled)
             Text(entry.name)
                 .font(settings.panelFont(size: size.panelText))
@@ -92,7 +108,11 @@ struct FileColumns: View {
             }
         }
         .frame(minHeight: size.row.height)
-        .folderDrop(entry.canExpand ? entry.url : nil, browser: browser)
+        .overlay {
+            if entry.canExpand { FileDropRegion(scope: .item(.folder(entry.url)), browser: browser) }
+        }
+        .background(FileDragSource(entry: entry, browser: browser, scope: .column(column), didEnd: onFileDragEnded,
+                                   selectOnPress: { browser.selectColumnItems([entry.id], in: column) }))
     }
 }
 

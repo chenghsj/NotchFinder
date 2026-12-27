@@ -500,7 +500,7 @@ final class FileBrowser {
         guard displayMode == .columns, let column = FileListing.Column(folder: folder, browser: self) else { return }
         let visibleItems = column.matchingIDs(items)
         let child = visibleItems.count == 1
-            ? column.entries.first { visibleItems.contains($0.id) && $0.canExpand }?.url
+            ? column.entries.first { $0.canExpand && visibleItems.contains($0.id) }?.url
             : nil
         activeColumn = folder
         selection = visibleItems
