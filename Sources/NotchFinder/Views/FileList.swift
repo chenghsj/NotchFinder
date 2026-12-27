@@ -64,7 +64,7 @@ struct FileList: View {
     private func fileRow(_ entry: FileEntry, stripe: NSColor? = nil) -> some View {
         let destination = browser.destination
         let expanded = browser.isExpandedInList(entry.url)
-        return FileRow(entry: entry, depth: listing.depth(of: entry.id), interfaceSize: settings.interfaceSize,
+        return FileRow(entry: entry, location: browser.subfolderLocation(of: entry), depth: listing.depth(of: entry.id), interfaceSize: settings.interfaceSize,
                        loadsFileIcon: browser.fileIconsEnabled, fontDesign: settings.appearance.fontStyle.design,
                        canExpand: entry.canExpand,
                        expanded: expanded,
@@ -440,6 +440,8 @@ private struct NativeFileListLayout: NSViewRepresentable {
 
 private struct FileRow: View {
     let entry: FileEntry
+    /// The subfolder a search match was found in.
+    let location: String?
     let depth: Int
     let interfaceSize: FileDisplaySize
     let loadsFileIcon: Bool
@@ -499,12 +501,20 @@ private struct FileRow: View {
                     .font(.system(size: interfaceSize.panelText, design: fontDesign))
                     .lineLimit(1)
                     .truncationMode(.middle)
+                    .layoutPriority(1)
+                if let location {
+                    Text(location)
+                        .font(.system(size: interfaceSize.panelText - 2, design: fontDesign))
+                        .foregroundStyle(.secondary)
+                        .lineLimit(1)
+                        .truncationMode(.head)
+                }
                 if !entry.tags.isEmpty {
                     Spacer(minLength: 4)
                     FileTagDots(tags: entry.tags, size: max(8, interfaceSize.panelText - 4))
                 }
             }
-            .help(entry.name)
+            .help(location.map { "\(entry.name) — \($0)" } ?? entry.name)
         }
         .frame(minHeight: rowHeight)
         .padding(.leading, CGFloat(depth) * (disclosureWidth + 2))

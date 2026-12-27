@@ -218,7 +218,31 @@ final class FileBrowser {
     }
 
     /// Matches from folders below the current one, shown after the current folder's own matches.
-    private var subfolderMatches: [FileEntry] = []
+    private var subfolderMatches: [FileEntry] = [] {
+        didSet {
+            guard case .folder(let folder) = destination else { return subfolderLocations = [:] }
+            subfolderLocations = subfolderMatches.reduce(into: [:]) {
+                $0[$1.id] = Self.relativeLocation(of: $1.url, in: folder)
+            }
+        }
+    }
+    private var subfolderLocations: [FileEntry.ID: String] = [:]
+
+    /// Where a subfolder match is, relative to the current folder. Nil for the folder's own items.
+    func subfolderLocation(of entry: FileEntry) -> String? { subfolderLocations[entry.id] }
+
+    /// A tooltip that tells same-named subfolder matches apart.
+    func tooltip(for entry: FileEntry) -> String {
+        subfolderLocation(of: entry).map { "\(entry.name) — \($0)" } ?? entry.name
+    }
+
+    nonisolated static func relativeLocation(of url: URL, in folder: URL) -> String? {
+        let root = canonicalFolderPath(folder)
+        let parent = canonicalFolderPath(url.deletingLastPathComponent())
+        guard parent != root else { return nil }
+        let prefix = root.hasSuffix("/") ? root : root + "/"
+        return parent.hasPrefix(prefix) ? String(parent.dropFirst(prefix.count)) : parent
+    }
     @ObservationIgnored private var subfolderSearch: (query: String, folder: URL, hidden: Bool)?
     @ObservationIgnored private var subfolderTask: Task<Void, Never>?
     var searchesSubfolders: Bool { settings.searchesSubfolders }

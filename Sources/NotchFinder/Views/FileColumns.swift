@@ -79,7 +79,7 @@ struct FileColumns: View {
                 .font(settings.panelFont(size: size.panelText))
                 .lineLimit(1)
                 .truncationMode(.middle)
-                .help(entry.name)
+                .help(browser.tooltip(for: entry))
             Spacer(minLength: 0)
             if !entry.tags.isEmpty {
                 FileTagDots(tags: entry.tags, size: max(8, size.panelText - 4))

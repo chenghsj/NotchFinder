@@ -35,6 +35,17 @@ extension AppKitTests.FinderFeaturesTests {
         #expect(!FileManager.default.fileExists(atPath: fixture.directory.appending(path: ".notchfinder-trash-origins.plist").path))
     }
 
+    @Test func subfolderMatchesAreLocatedRelativeToTheSearchedFolder() {
+        let folder = URL(filePath: "/Users/someone/Project", directoryHint: .isDirectory)
+        func location(_ path: String) -> String? {
+            FileBrowser.relativeLocation(of: URL(filePath: path), in: folder)
+        }
+        #expect(location("/Users/someone/Project/notes.txt") == nil)
+        #expect(location("/Users/someone/Project/Sources/notes.txt") == "Sources")
+        #expect(location("/Users/someone/Project/Sources/Models/notes.txt") == "Sources/Models")
+        #expect(location("/Users/someone/Projects/notes.txt") == "/Users/someone/Projects")
+    }
+
     @Test func aliasesPointAtTheirOriginalsKeepExistingItemsAndUndo() async throws {
         let fixture = try FeatureTestWorkspace()
         defer { fixture.cleanUp() }

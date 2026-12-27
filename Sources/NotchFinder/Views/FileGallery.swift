@@ -28,7 +28,7 @@ struct FileGallery: View {
                         .font(settings.panelFont(size: settings.interfaceSize.panelText, weight: .medium))
                         .lineLimit(1)
                         .truncationMode(.middle)
-                        .help(entry.name)
+                        .help(browser.tooltip(for: entry))
                 }
                 .padding(8)
                 Divider()
