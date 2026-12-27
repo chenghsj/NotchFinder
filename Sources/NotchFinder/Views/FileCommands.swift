@@ -23,6 +23,12 @@ struct FileCommands: View {
             Button(L10n.text("快速查看")) { browser.showPreview(items) }
             Button(L10n.text("取得資訊")) { browser.showInfo(items) }
             Button(L10n.text("在 Finder 中顯示")) { browser.revealInFinder(items) }
+            if !browser.terminalFolders(for: items).isEmpty {
+                Button(L10n.text("在終端機開啟")) { browser.openInTerminal(items) }
+            }
+            if !browser.showsTrash {
+                Button(L10n.text("分享…")) { browser.shareItems(items) }
+            }
             Divider()
 
             if browser.showsTrash {
@@ -37,7 +43,14 @@ struct FileCommands: View {
                 if items.count == 1, let item = items.first {
                     Button(L10n.text("重新命名")) { browser.beginEditing(.rename(item)) }
                         .disabled(browser.isUpdatingFiles)
+                } else {
+                    Button(L10n.text("重新命名 %@ 個項目…", String(describing: items.count))) {
+                        browser.beginEditing(.renameItems(browser.batchRenameTargets(items)))
+                    }
+                    .disabled(browser.isUpdatingFiles)
                 }
+                Button(L10n.text("製作替身")) { browser.makeAliases(items) }
+                    .disabled(browser.isUpdatingFiles)
                 Button(L10n.text("壓縮")) { browser.compressItems(items) }
                     .disabled(browser.isUpdatingFiles)
                 Button(L10n.text("加入暫存架")) { browser.addToShelf(items) }
@@ -46,6 +59,9 @@ struct FileCommands: View {
             Divider()
         } else if browser.isBrowsingFolder {
             Button(L10n.text("取得資訊")) { browser.showInfo() }
+            if !browser.terminalFolders(for: items).isEmpty {
+                Button(L10n.text("在終端機開啟")) { browser.openInTerminal(items) }
+            }
             if !browser.showsTrash {
                 Button(L10n.text("新增標籤…")) { browser.beginEditing(.createTag([])) }
                     .disabled(browser.isUpdatingFiles)

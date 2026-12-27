@@ -14,7 +14,10 @@ struct ClipboardHistoryStore: Sendable {
         return directory.appending(path: "History.plist", directoryHint: .notDirectory)
     }()
 
-    static let maxEntries = 30
+    /// The item counts the user can choose from. The largest is also what an archive may hold.
+    static let entryLimits = [30, 100, 300]
+    static let defaultEntryLimit = 30
+    static let maxEntries = 300
     static let maxPayloadBytes = 32 * 1024 * 1024
     private static let maxArchiveBytes = 64 * 1024 * 1024
 
@@ -32,6 +35,7 @@ struct ClipboardHistoryStore: Sendable {
         enum Kind: Codable {
             case files
             case text
+            case richText
             case image(type: String)
         }
 
@@ -49,6 +53,7 @@ struct ClipboardHistoryStore: Sendable {
             switch entry.contents {
             case .files: kind = .files
             case .text: kind = .text
+            case .richText: kind = .richText
             case .image(let type, _): kind = .image(type: type)
             case .empty: return nil
             }
@@ -66,6 +71,11 @@ struct ClipboardHistoryStore: Sendable {
             byteCount = try container.decode(Int.self, forKey: .byteCount)
             isPinned = try container.decodeIfPresent(Bool.self, forKey: .isPinned) ?? false
         }
+    }
+
+    private struct RichText: Codable {
+        let text: String
+        let formats: ClipboardTextFormats
     }
 
     let url: URL
@@ -139,6 +149,7 @@ struct ClipboardHistoryStore: Sendable {
                 switch entry.contents {
                 case .image(_, let image): data = image
                 case .text(let text): data = Data(text.utf8)
+                case .richText(let text, let formats): data = try encoder.encode(RichText(text: text, formats: formats))
                 case .files(let urls): data = try encoder.encode(urls)
                 case .empty: continue
                 }
@@ -154,7 +165,7 @@ struct ClipboardHistoryStore: Sendable {
 
     private func readPayload(at url: URL, record: Record) throws -> ClipboardContents {
         let maxSize = switch record.kind {
-        case .files: Self.maxArchiveBytes
+        case .files, .richText: Self.maxArchiveBytes
         case .text, .image: record.byteCount
         }
         guard let size = try regularFileSize(at: url), size <= maxSize else { throw CocoaError(.fileReadCorruptFile) }
@@ -165,6 +176,11 @@ struct ClipboardHistoryStore: Sendable {
         case .text:
             guard let text = String(data: data, encoding: .utf8) else { throw CocoaError(.fileReadCorruptFile) }
             contents = .text(text)
+        case .richText:
+            guard let rich = try? PropertyListDecoder().decode(RichText.self, from: data) else {
+                throw CocoaError(.fileReadCorruptFile)
+            }
+            contents = .richText(rich.text, rich.formats)
         case .files:
             guard let urls = try? PropertyListDecoder().decode([URL].self, from: data) else {
                 throw CocoaError(.fileReadCorruptFile)

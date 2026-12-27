@@ -35,6 +35,70 @@ extension AppKitTests.FinderFeaturesTests {
         #expect(!FileManager.default.fileExists(atPath: fixture.directory.appending(path: ".notchfinder-trash-origins.plist").path))
     }
 
+    @Test func subfolderMatchesAreLocatedRelativeToTheSearchedFolder() {
+        let folder = URL(filePath: "/Users/someone/Project", directoryHint: .isDirectory)
+        func location(_ path: String) -> String? {
+            FileBrowser.relativeLocation(of: URL(filePath: path), in: folder)
+        }
+        #expect(location("/Users/someone/Project/notes.txt") == nil)
+        #expect(location("/Users/someone/Project/Sources/notes.txt") == "Sources")
+        #expect(location("/Users/someone/Project/Sources/Models/notes.txt") == "Sources/Models")
+        #expect(location("/Users/someone/Projects/notes.txt") == "/Users/someone/Projects")
+    }
+
+    @Test func aliasesPointAtTheirOriginalsKeepExistingItemsAndUndo() async throws {
+        let fixture = try FeatureTestWorkspace()
+        defer { fixture.cleanUp() }
+        let workspace = try fixture.createFolder("Workspace")
+        let trash = FileTrash.isolated(try fixture.createFolder("Trash"))
+        let original = workspace.appending(path: "Notes.txt")
+        try Data("hello".utf8).write(to: original)
+        func target(of alias: URL) throws -> String {
+            try URL(resolvingAliasFileAt: alias).resolvingSymlinksInPath().path
+        }
+
+        let history = FileOperationHistory()
+        #expect(await history.perform { try LocalFileOperations.makeAliases([original], trashLocation: trash) } == nil)
+        let alias = workspace.appending(path: L10n.text("%@ 的替身", "Notes"))
+        #expect(try target(of: alias) == original.resolvingSymlinksInPath().path)
+
+        // A second alias keeps the first one.
+        #expect(await history.perform { try LocalFileOperations.makeAliases([original], trashLocation: trash) } == nil)
+        let second = workspace.appending(path: L10n.text("%@ 的替身", "Notes") + " 2")
+        #expect(try target(of: second) == original.resolvingSymlinksInPath().path)
+        #expect(try target(of: alias) == original.resolvingSymlinksInPath().path)
+
+        #expect(await history.replay(.undo) == nil)
+        #expect(!FileManager.default.fileExists(atPath: second.path))
+        #expect(FileManager.default.fileExists(atPath: alias.path))
+        #expect(try FileManager.default.contentsOfDirectory(atPath: workspace.path).allSatisfy { !$0.hasPrefix(".notchfinder") })
+    }
+
+    @Test func numberedRenameKeepsExtensionsSkipsTakenNamesAndUndoes() async throws {
+        let fixture = try FeatureTestWorkspace()
+        defer { fixture.cleanUp() }
+        let workspace = try fixture.createFolder("Workspace")
+        func names() throws -> [String] { try FileManager.default.contentsOfDirectory(atPath: workspace.path).sorted() }
+        let photo = workspace.appending(path: "IMG_2.png")
+        let notes = workspace.appending(path: "notes.txt")
+        let folder = workspace.appending(path: "Folder", directoryHint: .isDirectory)
+        try Data([1]).write(to: photo)
+        try Data([2]).write(to: notes)
+        try FileManager.default.createDirectory(at: folder, withIntermediateDirectories: false)
+        // Not selected, and already holds the second number for .txt files.
+        try Data([3]).write(to: workspace.appending(path: "Trip 2.txt"))
+
+        let history = FileOperationHistory()
+        #expect(await history.perform { try LocalFileOperations.renameNumbered([photo, notes, folder], to: "Trip") } == nil)
+        #expect(try names() == ["Trip 1.png", "Trip 2.txt", "Trip 3.txt", "Trip 4"])
+        #expect(try Data(contentsOf: workspace.appending(path: "Trip 2.txt")) == Data([3]))
+        #expect(try Data(contentsOf: workspace.appending(path: "Trip 3.txt")) == Data([2]))
+
+        #expect(await history.replay(.undo) == nil)
+        #expect(try names() == ["Folder", "IMG_2.png", "Trip 2.txt", "notes.txt"])
+        #expect(throws: LocalFileOperations.Failure.self) { try LocalFileOperations.renameNumbered([photo], to: "a/b") }
+    }
+
     @Test func duplicateTagsPutBackAndDeleteImmediatelySupportUndoRedoAndTrashIsolation() async throws {
         let fixture = try FeatureTestWorkspace()
         defer { fixture.cleanUp() }
@@ -364,6 +428,45 @@ extension AppKitTests.FinderFeaturesTests {
         let greenEntry = try #require(browser.entries.first { $0.name == "ColoredFolder" })
         let greenRGB = try centerRGB(await FileIconCache.loadIcon(for: greenEntry, scale: 2))
         #expect(greenRGB.g > greenRGB.r + 0.3 && greenRGB.g > greenRGB.b + 0.2)
+    }
+
+    @Test func largeFoldersReadEveryKindOfTagInNameOrder() async throws {
+        let fixture = try FeatureTestWorkspace()
+        defer { fixture.cleanUp() }
+        let manager = FileManager.default
+        // Enough files to be read in more than one group of batches.
+        let names = (0..<4_200).map { String(format: "file %04d.txt", $0) }
+        for name in names {
+            #expect(manager.createFile(atPath: fixture.directory.appending(path: name).path, contents: nil))
+        }
+        func file(_ index: Int) -> URL { fixture.directory.appending(path: names[index]) }
+        try FinderTags.writeFileTags([FileTag(name: "Work", color: .blue), FileTag(name: "Later", color: .none)],
+                                     to: file(0))
+        try FinderTags.writeFileTags([FileTag(name: "Work", color: .blue)], to: file(4_199))
+        // The system reports a Finder label as a tag, even on a file with no tags of its own.
+        try (file(300) as NSURL).setResourceValue(NSNumber(value: FinderTagColor.red.rawValue), forKey: .labelNumberKey)
+        try manager.createSymbolicLink(at: fixture.directory.appending(path: "link.txt"), withDestinationURL: file(0))
+        try FinderTags.writeFileTags([FileTag(name: "Folder", color: .green)], to: fixture.createFolder("Tagged folder"))
+
+        let entries = try await FileBrowser.readContents(of: fixture.directory, includeHidden: false)
+
+        let order = entries.map(\.url.lastPathComponent)
+        #expect(order.count == names.count + 2)
+        #expect(order.first == "Tagged folder" && order.last == "link.txt"
+            && order.dropFirst().dropLast().elementsEqual(names))
+        var read: [String: [String]] = [:]
+        var system: [String: [String]] = [:]
+        for entry in entries {
+            let name = entry.url.lastPathComponent
+            if !entry.tags.isEmpty { read[name] = entry.tags.map(\.name) }
+            let tagNames = try? URL(fileURLWithPath: entry.url.path).resourceValues(forKeys: [.tagNamesKey]).tagNames
+            if let tagNames, !tagNames.isEmpty { system[name] = tagNames }
+        }
+        #expect(read == system)
+        #expect(read.keys.sorted() == ["Tagged folder", "file 0000.txt", "file 0300.txt", "file 4199.txt", "link.txt"])
+        #expect(read["link.txt"] == ["Work", "Later"])
+        #expect(entries.first { $0.url.lastPathComponent == names[0] }?.tags
+            == [FileTag(name: "Work", color: .blue), FileTag(name: "Later", color: .none)])
     }
 
     @Test func mediaFilesGeneratePreviewThumbnailsAndFallbackGracefully() async throws {

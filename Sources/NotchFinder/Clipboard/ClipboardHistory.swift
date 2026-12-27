@@ -93,6 +93,8 @@ final class ClipboardHistory {
 
     private static let preferenceKey = "recordsClipboardHistory"
     private static let retentionKey = "clipboardHistoryRetentionDays"
+    private static let entryLimitKey = "clipboardHistoryEntryLimit"
+    private static let excludedAppsKey = "clipboardExcludedApps"
     private static let ignoredTypes: Set<String> = [
         "org.nspasteboard.ConcealedType",
         "org.nspasteboard.TransientType",
@@ -110,7 +112,21 @@ final class ClipboardHistory {
             expireEntries()
         }
     }
+    /// The most items kept, pinned ones included. Lowering it drops the oldest unpinned items.
+    var entryLimit: Int {
+        didSet {
+            guard entryLimit != oldValue else { return }
+            defaults.set(entryLimit, forKey: Self.entryLimitKey)
+            expireEntries()
+        }
+    }
+    /// Bundle identifiers of apps whose copies are neither recorded nor shown.
+    private(set) var excludedApps: [String]
     private var currentSnapshot: ClipboardSnapshot?
+    @ObservationIgnored private var excludedChangeCount: Int?
+    @ObservationIgnored private let frontmostApp: () -> String?
+    /// The frontmost app at the previous sample, so a copy made just before an app switch is still attributed to it.
+    @ObservationIgnored private var previousFrontmostApp: String?
     @ObservationIgnored private var recordedChangeCount: Int?
     @ObservationIgnored private var suppressedPreviewChangeCount: Int?
     @ObservationIgnored private let pasteboard: NSPasteboard
@@ -123,11 +139,16 @@ final class ClipboardHistory {
     @ObservationIgnored private var expirationTimer: Timer?
 
     init(pasteboard: NSPasteboard = .general, defaults: UserDefaults = .standard,
-         storageURL: URL = ClipboardHistoryStore.defaultURL) {
+         storageURL: URL = ClipboardHistoryStore.defaultURL,
+         frontmostApp: @escaping () -> String? = { NSWorkspace.shared.frontmostApplication?.bundleIdentifier }) {
         self.pasteboard = pasteboard
         self.defaults = defaults
+        self.frontmostApp = frontmostApp
+        excludedApps = defaults.stringArray(forKey: Self.excludedAppsKey) ?? []
         store = ClipboardHistoryStore(url: storageURL)
         retention = ClipboardRetention(rawValue: defaults.integer(forKey: Self.retentionKey)) ?? .week
+        let limit = defaults.integer(forKey: Self.entryLimitKey)
+        entryLimit = ClipboardHistoryStore.entryLimits.contains(limit) ? limit : ClipboardHistoryStore.defaultEntryLimit
         do {
             let loaded = try store.load()
             entries = loaded.entries
@@ -153,6 +174,14 @@ final class ClipboardHistory {
             isRecording = false
             updateCaptureTimer()
         }
+    }
+
+    func setExcluded(_ excluded: Bool, app bundleIdentifier: String) {
+        var apps = excludedApps.filter { $0 != bundleIdentifier }
+        if excluded { apps.append(bundleIdentifier) }
+        guard apps != excludedApps else { return }
+        excludedApps = apps
+        defaults.set(apps, forKey: Self.excludedAppsKey)
     }
 
     func setPreviewVisible(_ visible: Bool) {
@@ -190,7 +219,7 @@ final class ClipboardHistory {
             }
             let pins = entries.filter(\.isPinned)
             let usedBytes = pins.reduce(0) { $0 + $1.contents.byteCount }
-            return pins.count < ClipboardHistoryStore.maxEntries && bytes <= ClipboardHistoryStore.maxPayloadBytes - usedBytes
+            return pins.count < entryLimit && bytes <= ClipboardHistoryStore.maxPayloadBytes - usedBytes
                 ? .available : .atCapacity
         }
     }
@@ -293,12 +322,20 @@ final class ClipboardHistory {
             suppressedPreviewChangeCount = nil
         }
         let needsRecording = isRecording && count != recordedChangeCount
+        // While recording, a new copy is seen within one timer interval, so it was made by the app that is
+        // frontmost now or by the one that was frontmost at the previous sample.
+        let app = isRecording && !excludedApps.isEmpty ? frontmostApp() : nil
+        if needsRecording, [app, previousFrontmostApp].contains(where: { $0.map(excludedApps.contains) == true }) {
+            excludedChangeCount = count
+        }
+        previousFrontmostApp = app
         let needsPreview = isPreviewVisible && count != suppressedPreviewChangeCount
             && (forcePreview || count != currentSnapshot?.changeCount)
         guard needsRecording || needsPreview else { return }
 
         let types = pasteboard.types ?? []
-        let contents: ClipboardContents = !types.isEmpty && Self.ignoredTypes.isDisjoint(with: types.map(\.rawValue))
+        let contents: ClipboardContents = !types.isEmpty && count != excludedChangeCount
+            && Self.ignoredTypes.isDisjoint(with: types.map(\.rawValue))
             ? ClipboardContents.read(from: pasteboard, allowImageFallback: needsPreview)
             : .empty
         guard count == pasteboard.changeCount else {
@@ -331,7 +368,7 @@ final class ClipboardHistory {
     private func retainedEntries() -> [Entry] {
         let cutoff = Date.now.addingTimeInterval(-retention.interval)
         var remainingBytes = ClipboardHistoryStore.maxPayloadBytes
-        var remainingCount = ClipboardHistoryStore.maxEntries
+        var remainingCount = entryLimit
         var keptIDs: Set<UUID> = []
         for entry in entries where entry.isPinned && entry.contents != .empty {
             guard remainingCount > 0, entry.contents.byteCount <= remainingBytes else { continue }

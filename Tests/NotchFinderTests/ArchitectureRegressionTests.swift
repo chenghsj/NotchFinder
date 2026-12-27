@@ -1963,6 +1963,49 @@ extension AppKitTests.ArchitectureRegressionTests {
     }
 
     @Test @available(macOS 14.4, *)
+    func fileCommandsOfferSharingAliasesTerminalAndNumberedRename() async throws {
+        let fixture = try TestWorkspace()
+        defer { fixture.cleanUp() }
+        let file = fixture.directory.appending(path: "Note.txt")
+        let folder = fixture.directory.appending(path: "Folder", directoryHint: .isDirectory)
+        try Data().write(to: file)
+        try FileManager.default.createDirectory(at: folder, withIntermediateDirectories: false)
+        let browser = FileBrowser(initialDirectory: fixture.directory, settings: NotchSettings(defaults: fixture.defaults))
+        browser.reload()
+        try await waitUntil { !browser.isLoading && browser.entries.count == 2 }
+        func menu(_ items: Set<URL>) -> NSMenu {
+            NSHostingMenu(rootView: FileCommands(browser: browser, items: items, cleanupInstaller: false))
+        }
+        let fileID = try #require(browser.entries.first { !$0.isFolder }?.id)
+        let folderID = try #require(browser.entries.first(where: \.isFolder)?.id)
+        let terminal = L10n.text("在終端機開啟")
+        let renameAll = L10n.text("重新命名 %@ 個項目…", "2")
+
+        let fileMenu = menu([fileID])
+        #expect(fileMenu.item(withTitle: L10n.text("分享…")) != nil)
+        #expect(fileMenu.item(withTitle: L10n.text("製作替身")) != nil)
+        #expect(fileMenu.item(withTitle: L10n.text("重新命名")) != nil)
+        #expect(fileMenu.item(withTitle: terminal) == nil)
+        #expect(menu([folderID]).item(withTitle: terminal) != nil)
+        #expect(menu([]).item(withTitle: terminal) != nil)
+
+        let both = menu([fileID, folderID])
+        #expect(both.item(withTitle: renameAll) != nil)
+        #expect(both.item(withTitle: L10n.text("重新命名")) == nil)
+        #expect(both.item(withTitle: terminal) == nil)
+
+        // The numbered rename starts from the first listed item's name and applies in list order.
+        let targets = browser.batchRenameTargets([fileID, folderID])
+        browser.beginEditing(.renameItems(targets))
+        #expect(browser.editing == .renameItems(targets))
+        browser.editText = "Trip"
+        browser.commitEditing()
+        try await waitUntil { !browser.isUpdatingFiles && browser.editing == nil }
+        let names = try FileManager.default.contentsOfDirectory(atPath: fixture.directory.path).filter { !$0.hasPrefix(".") }
+        #expect(Set(names) == ["Trip 1", "Trip 2.txt"] || Set(names) == ["Trip 2", "Trip 1.txt"])
+    }
+
+    @Test @available(macOS 14.4, *)
     func fileTagMenuShowsListedTagsThenReconcilesExternalEdits() async throws {
         let fixture = try TestWorkspace()
         defer { fixture.cleanUp() }
@@ -2306,6 +2349,79 @@ extension AppKitTests.ArchitectureRegressionTests {
         #expect(abs(sorted.tableColumns[0].width - width) <= 1)
         #expect(abs(sorted.visibleRect.minY - y) <= 1)
         #expect(window.firstResponder === sorted)
+    }
+
+    @Test func selectingInALargeColumnDoesNotRevisitEveryRow() async throws {
+        let fixture = try TestWorkspace()
+        defer { fixture.cleanUp() }
+        let settings = NotchSettings(defaults: fixture.defaults)
+        let browser = try await sortedListFixture(fixture.directory, settings: settings, count: 6_000)
+        browser.setDisplayMode(.columns)
+        let files = browser.entries
+        func columns() -> some View {
+            FileList(browser: browser, settings: settings, listing: browser.listing,
+                     releaseSearchFocus: {}, onFileDragEnded: {},
+                     columnCustomization: settings.fileListColumnStorage(for: browser.destination))
+                .defaultAppStorage(fixture.defaults)
+        }
+        _ = NSApplication.shared
+        let window = NSWindow(contentRect: NSRect(x: 0, y: 0, width: 830, height: 430),
+                              styleMask: .borderless, backing: .buffered, defer: false)
+        let host = NSHostingView(rootView: columns())
+        window.contentView = host
+        func column() -> NSTableView? {
+            host.layoutSubtreeIfNeeded()
+            return window.table(at: NSPoint(x: 80, y: 215))
+        }
+        try await waitUntil { column()?.numberOfRows == files.count }
+        let clock = ContinuousClock()
+        let start = clock.now
+        for index in [3, 5, 7] {
+            browser.selectColumnItems([files[index].id], in: nil)
+            host.rootView = columns()
+            try await waitUntil { column()?.selectedRowIndexes == IndexSet(integer: index) }
+        }
+        // Each row once held the whole column, and every selection compared them all: seconds at this size.
+        #expect(clock.now - start < .seconds(2))
+    }
+
+    @Test func columnRowsAcceptDropsOnlyOnFolders() async throws {
+        let fixture = try TestWorkspace()
+        defer { fixture.cleanUp() }
+        let settings = NotchSettings(defaults: fixture.defaults)
+        let date = Date(timeIntervalSince1970: 0)
+        let entries = ["Folder", "a.txt", "b.txt"].map { name in
+            FileEntry(url: fixture.directory.appending(path: name), name: name, isFolder: name == "Folder",
+                      isSymbolicLink: false, fileKind: name == "Folder" ? .folder : .file, fileSize: 0,
+                      modified: date, added: date)
+        }
+        let source = BrowserContentRefresh.Source(read: { _, _ in entries },
+                                                  searchUpdates: BrowserContentRefresh.Source.live.searchUpdates)
+        let browser = FileBrowser(initialDirectory: fixture.directory, settings: settings, contentSource: source)
+        browser.reload()
+        try await waitUntil { !browser.isLoading }
+        browser.setDisplayMode(.columns)
+        _ = NSApplication.shared
+        let window = NSWindow(contentRect: NSRect(x: 0, y: 0, width: 830, height: 430),
+                              styleMask: .borderless, backing: .buffered, defer: false)
+        let host = NSHostingView(rootView: FileList(
+            browser: browser, settings: settings, listing: browser.listing, releaseSearchFocus: {}, onFileDragEnded: {},
+            columnCustomization: settings.fileListColumnStorage(for: browser.destination)
+        ).defaultAppStorage(fixture.defaults))
+        window.contentView = host
+        func views<V: NSView>(_ type: V.Type, in view: NSView) -> [V] {
+            (view as? V).map { [$0] } ?? [] + view.subviews.flatMap { views(type, in: $0) }
+        }
+        func rowFrames<V: NSView>(_ type: V.Type) -> [NSRect] {
+            host.layoutSubtreeIfNeeded()
+            return views(type, in: host).map { $0.convert($0.bounds, to: nil) }.sorted { $0.minY > $1.minY }
+        }
+        try await waitUntil { rowFrames(FileDragTarget.self).count == entries.count }
+        let dropRegions = views(FileDropRegion.Receiver.self, in: host).filter {
+            if case .item = $0.scope { true } else { false }
+        }
+        // The folder sorts first, and its whole row takes the drop.
+        #expect(dropRegions.map { $0.convert($0.bounds, to: nil) } == [rowFrames(FileDragTarget.self)[0]])
     }
 
     @Test func wideListRestoresNarrowedColumnsAfterFolderNavigation() async throws {

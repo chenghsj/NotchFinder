@@ -1,13 +1,14 @@
 import Foundation
 
-struct FileListing {
-    struct Column: Identifiable {
+struct FileListing: Equatable {
+    struct Column: Identifiable, Equatable {
         let id: URL?
         let entries: [FileEntry]
         let isLoading: Bool
         let isActive: Bool
         let index: Int
         let revealedFolder: URL?
+        private let build: Int
 
         @MainActor
         init?(folder: URL?, browser: FileBrowser, order: ([FileEntry]) -> [FileEntry] = { $0 }) {
@@ -25,7 +26,10 @@ struct FileListing {
             id = folder
             isActive = browser.activeColumn == folder
             revealedFolder = browser.columnPath.indices.contains(index) ? browser.columnPath[index] : nil
+            build = FileListing.nextBuild()
         }
+
+        static func == (first: Self, second: Self) -> Bool { first.build == second.build }
 
         func selected(from ids: Set<URL>) -> Set<URL> {
             isActive ? matchingIDs(ids) : []
@@ -80,9 +84,23 @@ struct FileListing {
     let columns: [Column]
     private var depths: [URL: Int] = [:]
     private var descendantCounts: [URL: Int] = [:]
+    private let build: Int
+
+    /// Numbers each listing and column as it is built. SwiftUI compares the views that hold one on every
+    /// update, and comparing this number spares it from comparing every row.
+    @MainActor private static var builds = 0
+
+    @MainActor
+    private static func nextBuild() -> Int {
+        builds += 1
+        return builds
+    }
+
+    static func == (first: Self, second: Self) -> Bool { first.build == second.build }
 
     @MainActor
     init(browser: FileBrowser, settings: NotchSettings, inDisplayOrder: Bool = true) {
+        build = Self.nextBuild()
         displayMode = browser.displayMode
         if browser.isFiltering {
             entries = []

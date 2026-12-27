@@ -205,6 +205,36 @@ enum FinderTags {
         }
     }
 
+    /// A file's tag names, as `tagNamesKey` reports them.
+    ///
+    /// The system looks them up one file at a time, which dominates reading a large folder where few
+    /// files have tags. Listing a file's attribute names is several times cheaper and rules most out.
+    static func tagNames(of url: URL, isSymbolicLink: Bool) -> [String] {
+        // The system reports a symbolic link's tags from the file it points to.
+        guard isSymbolicLink || mayHaveTags(url) else { return [] }
+        return (try? url.resourceValues(forKeys: [.tagNamesKey]).tagNames) ?? []
+    }
+
+    /// False when the file has neither tags nor Finder info, whose label the system reports as a tag.
+    private static func mayHaveTags(_ url: URL) -> Bool {
+        url.withUnsafeFileSystemRepresentation { path in
+            guard let path else { return true }
+            return withUnsafeTemporaryAllocation(of: CChar.self, capacity: 1_024) { names in
+                guard let start = names.baseAddress else { return true }
+                let length = listxattr(path, start, names.count, XATTR_NOFOLLOW)
+                // The names did not fit, or the volume cannot list them. Let the system decide.
+                guard length >= 0 else { return true }
+                var name = start
+                let end = start + length
+                while name < end {
+                    if strcmp(name, userTagsXattr) == 0 || strcmp(name, XATTR_FINDERINFO_NAME) == 0 { return true }
+                    name += strlen(name) + 1
+                }
+                return false
+            }
+        }
+    }
+
     static func readFileTags(at url: URL, knownNames: [String]? = nil,
                              fallbackColors: [String: FinderTagColor] = [:]) -> [FileTag] {
         // Listing URLs can retain prefetched tag names across undo, redo, or an external edit.

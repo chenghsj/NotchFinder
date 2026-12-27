@@ -221,6 +221,51 @@ enum LocalFileOperations {
         }
     }
 
+    static func makeAliases(_ items: [URL], trashLocation: FileTrash = .current) throws -> [FileReversal] {
+        try perform(topLevelSources(items), verb: L10n.text("製作替身")) { source in
+            guard source.path != "/" else { throw Failure(L10n.text("無法為此項目製作替身")) }
+            let folder = source.deletingLastPathComponent().resolvingSymlinksInPath().standardizedFileURL
+            let bookmark = try source.bookmarkData(options: .suitableForBookmarkFile)
+            let staging = folder.appendingPathComponent(".notchfinder-copy-\(UUID().uuidString)", isDirectory: true)
+            try FileManager.default.createDirectory(at: staging, withIntermediateDirectories: false,
+                                                    attributes: [.posixPermissions: 0o700])
+            defer { try? removeCopyStaging(staging) }
+            let draft = staging.appendingPathComponent("item", isDirectory: false)
+            try URL.writeBookmarkData(bookmark, to: draft)
+            // Finder names an alias after its original and drops the extension, which no longer describes the file.
+            let name = L10n.text("%@ 的替身", source.deletingPathExtension().lastPathComponent)
+            let destination = folder.appendingPathComponent(name, isDirectory: false)
+            do {
+                try moveWithoutReplacing(draft, to: destination)
+                return .removeNewItem(destination, location: trashLocation)
+            } catch let error as CocoaError where error.code == .fileWriteFileExists {
+                return try publishCopy(draft, to: destination, duplicate: true, trashLocation: trashLocation)
+            }
+        }
+    }
+
+    /// Renames items to `name 1`, `name 2`, … in the given order, keeping each extension.
+    static func renameNumbered(_ items: [URL], to name: String) throws -> [FileReversal] {
+        let base = try checkedName(name)
+        var number = 0
+        return try perform(items, verb: L10n.text("重新命名")) { item in
+            let ext = item.pathExtension
+            while true {
+                number += 1
+                let numbered = ext.isEmpty ? "\(base) \(number)" : "\(base) \(number).\(ext)"
+                guard numbered != item.lastPathComponent else { return nil }
+                let destination = item.deletingLastPathComponent()
+                    .appendingPathComponent(numbered, isDirectory: item.hasDirectoryPath)
+                do {
+                    return try .move(item, to: destination)
+                } catch let error as CocoaError where error.code == .fileWriteFileExists {
+                    // Another item already has this number. Take the next one.
+                    continue
+                }
+            }
+        }
+    }
+
     private static func tagTargets(_ items: [URL]) -> [URL] {
         items.filter { $0.isFileURL && $0.path.hasPrefix("/") }
     }
@@ -330,6 +375,10 @@ enum LocalFileOperations {
             }
         }
 
+        DiskImageInstall.ejectDisks(ofImages: requests.flatMap { request in
+            request.items.map { request.directory.appendingPathComponent($0.name, isDirectory: false) }
+        })
+
         var errors: [String] = []
         var recovery: TrashRemovalRequest?
         for request in requests {
@@ -361,7 +410,9 @@ enum LocalFileOperations {
     }
 
     static func trash(_ items: [URL]) throws -> [FileReversal] {
-        try perform(topLevelSources(items), verb: L10n.text("移到垃圾桶")) { try .trash($0) }
+        let sources = topLevelSources(items)
+        DiskImageInstall.ejectDisks(ofImages: sources)
+        return try perform(sources, verb: L10n.text("移到垃圾桶")) { try .trash($0) }
     }
 
     static func emptyTrash(at directory: URL, retrying request: TrashRemovalRequest? = nil,

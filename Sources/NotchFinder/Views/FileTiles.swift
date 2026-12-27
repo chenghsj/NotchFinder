@@ -109,7 +109,7 @@ struct FileTiles: View {
             FileCommands(browser: browser, items: selected ? browser.selection : [entry.id],
                          cleanupInstaller: settings.cleansDiskImageAfterInstall)
         }
-        .help(entry.name)
+        .help(browser.tooltip(for: entry))
         .folderDrop(entry.canExpand ? entry.url : nil, browser: browser)
         .background(FileDragSource(entry: entry, browser: browser,
                                    allowsMovingSelection: true, didEnd: onFileDragEnded,

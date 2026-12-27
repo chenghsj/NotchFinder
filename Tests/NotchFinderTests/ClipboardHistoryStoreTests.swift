@@ -23,6 +23,211 @@ extension AppKitTests.ClipboardHistoryStoreTests {
         #expect(try ClipboardHistoryStore(url: fixture.archive).load().entries.map(\.contents) == [.text("B")])
     }
 
+    @Test func styledTextKeepsItsRTFAndHTMLThroughHistoryAndRestore() throws {
+        let fixture = try Fixture()
+        defer { fixture.cleanUp() }
+        let board = NSPasteboard.withUniqueName()
+        defer { board.releaseGlobally() }
+        let styled = NSAttributedString(string: "Bold move", attributes: [.font: NSFont.boldSystemFont(ofSize: 14)])
+        let rtf = try #require(styled.rtf(from: NSRange(location: 0, length: styled.length)))
+        let html = Data("<b>Bold</b> move".utf8)
+        board.clearContents()
+        try #require(board.setData(rtf, forType: .rtf))
+        try #require(board.setData(html, forType: .html))
+        try #require(board.setString("Bold move", forType: .string))
+        let expected = ClipboardContents.richText("Bold move", .init(rtf: rtf, html: html))
+        #expect(ClipboardContents.read(from: board) == expected)
+
+        let history = ClipboardHistory(pasteboard: board, defaults: fixture.defaults, storageURL: fixture.archive)
+        history.setRecording(true)
+        defer { history.setRecording(false) }
+        try #require(ClipboardContents.text("Plain").write(to: board))
+        history.sample(allowPrompt: true)
+        #expect(history.entries.map(\.contents) == [.text("Plain"), expected])
+        history.finishSaving()
+        #expect(try ClipboardHistoryStore(url: fixture.archive).load().entries.map(\.contents) == [.text("Plain"), expected])
+
+        let row = try #require(history.timeline.rows.first { $0.contents == expected })
+        #expect(history.restore(row) != nil)
+        #expect(board.data(forType: .rtf) == rtf)
+        #expect(board.data(forType: .html) == html)
+        #expect(board.string(forType: .string) == "Bold move")
+        history.sample(allowPrompt: true)
+        #expect(history.entries.map(\.contents) == [expected, .text("Plain")])
+    }
+
+    @Test func aCopyMadeJustBeforeLeavingAnExcludedAppIsNotRecorded() throws {
+        let fixture = try Fixture()
+        defer { fixture.cleanUp() }
+        let board = NSPasteboard.withUniqueName()
+        defer { board.releaseGlobally() }
+        var frontmost: String? = "com.example.passwords"
+        let history = ClipboardHistory(pasteboard: board, defaults: fixture.defaults, storageURL: fixture.archive,
+                                       frontmostApp: { frontmost })
+        history.setExcluded(true, app: "com.example.passwords")
+        history.setPreviewVisible(true)
+        history.setRecording(true)
+        defer { history.setRecording(false); history.setPreviewVisible(false) }
+
+        // The copy and the switch to another app both happen before the next sample.
+        try #require(ClipboardContents.text("secret").write(to: board))
+        frontmost = "com.example.editor"
+        history.sample(allowPrompt: true)
+        history.sample(allowPrompt: true)
+        #expect(history.entries.isEmpty && history.timeline.rows.isEmpty)
+
+        try #require(ClipboardContents.text("public").write(to: board))
+        history.sample(allowPrompt: true)
+        #expect(history.entries.map(\.contents) == [.text("public")])
+    }
+
+    @Test func entryLimitIsAdjustablePersistsAndTrimsTheOldestUnpinnedItems() throws {
+        let fixture = try Fixture()
+        defer { fixture.cleanUp() }
+        let board = NSPasteboard.withUniqueName()
+        defer { board.releaseGlobally() }
+        let pinned = ClipboardHistory.Entry(copiedAt: .now.addingTimeInterval(-3_600), contents: .text("Pinned"), isPinned: true)
+        try ClipboardHistoryStore(url: fixture.archive).save([pinned])
+        let history = ClipboardHistory(pasteboard: board, defaults: fixture.defaults, storageURL: fixture.archive)
+        #expect(history.entryLimit == ClipboardHistoryStore.defaultEntryLimit)
+        history.entryLimit = 100
+        history.setRecording(true)
+        for index in 0..<120 {
+            board.clearContents()
+            try #require(board.setString("Item \(index)", forType: .string))
+            history.sample(allowPrompt: true)
+        }
+        #expect(history.entries.count == 100)
+        history.setRecording(false)
+        history.finishSaving()
+
+        let reopened = ClipboardHistory(pasteboard: board, defaults: fixture.defaults, storageURL: fixture.archive)
+        #expect(reopened.entryLimit == 100)
+        #expect(reopened.entries.count == 100)
+        reopened.entryLimit = 30
+        #expect(reopened.entries.count == 30)
+        #expect(reopened.entries.contains { $0.id == pinned.id })
+        #expect(reopened.entries.first?.contents == .text("Item 119"))
+        reopened.finishSaving()
+        #expect(try ClipboardHistoryStore(url: fixture.archive).load().entries.count == 30)
+    }
+
+    @Test func styledPreviewKeepsFontTraitsAndDropsSourceColors() throws {
+        let styled = NSMutableAttributedString(string: "Bold plain")
+        styled.addAttributes([.font: NSFont.boldSystemFont(ofSize: 14), .foregroundColor: NSColor.black,
+                              .backgroundColor: NSColor.white], range: NSRange(location: 0, length: 4))
+        let rtf = try #require(styled.rtf(from: NSRange(location: 0, length: styled.length)))
+        let preview = try #require(ClipboardStyledText.sanitized(rtf: rtf, limit: 7))
+        #expect(preview.string == "Bold pl")
+        let attributes = preview.attributes(at: 0, effectiveRange: nil)
+        let font = try #require(attributes[.font] as? NSFont)
+        #expect(font.fontDescriptor.symbolicTraits.contains(.bold))
+        #expect(attributes[.foregroundColor] == nil && attributes[.backgroundColor] == nil)
+        #expect(String(ClipboardStyledText.attributed(preview, baseSize: 13).characters) == "Bold pl")
+        #expect(ClipboardStyledText.sanitized(rtf: Data("not rtf".utf8), limit: 7) == nil)
+    }
+
+    @Test func textCopiedWithAnImageKeepsBothThroughHistoryAndRestore() throws {
+        let fixture = try Fixture()
+        defer { fixture.cleanUp() }
+        let board = NSPasteboard.withUniqueName()
+        defer { board.releaseGlobally() }
+        let image = Data(repeating: 0xAB, count: 4_096)
+        board.clearContents()
+        try #require(board.setData(image, forType: .png))
+        try #require(board.setString("https://example.com/cat.png", forType: .string))
+        let expected = ClipboardContents.richText("https://example.com/cat.png",
+                                                  .init(imageType: NSPasteboard.PasteboardType.png.rawValue, image: image))
+        #expect(ClipboardContents.read(from: board) == expected)
+        #expect(expected.imageData == image && expected.byteCount == 27 + image.count)
+
+        let history = ClipboardHistory(pasteboard: board, defaults: fixture.defaults, storageURL: fixture.archive)
+        history.setRecording(true)
+        defer { history.setRecording(false) }
+        try #require(ClipboardContents.text("Plain").write(to: board))
+        history.sample(allowPrompt: true)
+        history.finishSaving()
+        #expect(try ClipboardHistoryStore(url: fixture.archive).load().entries.map(\.contents) == [.text("Plain"), expected])
+
+        let row = try #require(history.timeline.rows.first { $0.contents == expected })
+        #expect(history.restore(row) != nil)
+        #expect(board.data(forType: .png) == image)
+        #expect(board.string(forType: .string) == "https://example.com/cat.png")
+
+        board.clearContents()
+        try #require(board.setData(Data(repeating: 0, count: ClipboardTextFormats.maxImageBytes + 1), forType: .png))
+        try #require(board.setString("Too big", forType: .string))
+        #expect(ClipboardContents.read(from: board) == .text("Too big"))
+    }
+
+    @Test func htmlPreviewKeepsStructureAndStylesWithoutLoadingAnything() throws {
+        let html = """
+        <meta charset='utf-8'><p>Hello <b>bold</b> and
+          <span style="font-weight: 700; font-style: italic">both</span></p>
+        <p><a href="https://example.com/page">link</a><img src="https://tracker.example/pixel.png">
+        <script>alert(1)</script><a href="file:///etc/passwd">local</a></p>
+        <ul><li>中文 <s>gone</s></li></ul><b style="font-weight:normal">plain</b>
+        """
+        let preview = try #require(ClipboardStyledText.styled(html: Data(html.utf8), limit: 20_000))
+        #expect(preview.string == "Hello bold and both\nlink local\n• 中文 gone\nplain")
+        func attributes(of word: String) -> [NSAttributedString.Key: Any] {
+            preview.attributes(at: (preview.string as NSString).range(of: word).location, effectiveRange: nil)
+        }
+        func traits(of word: String) -> NSFontDescriptor.SymbolicTraits {
+            (attributes(of: word)[.font] as? NSFont)?.fontDescriptor.symbolicTraits ?? []
+        }
+        #expect(traits(of: "bold").contains(.bold) && !traits(of: "Hello").contains(.bold))
+        #expect(traits(of: "both").isSuperset(of: [.bold, .italic]))
+        #expect(!traits(of: "plain").contains(.bold))
+        #expect(attributes(of: "link")[.link] as? URL == URL(string: "https://example.com/page"))
+        #expect(attributes(of: "local")[.link] == nil)
+        #expect(attributes(of: "gone")[.strikethroughStyle] != nil)
+        #expect(ClipboardStyledText.styled(html: Data(html.utf8), limit: 9)?.string == "Hello bol")
+        #expect(ClipboardStyledText.styled(html: Data("<img src='https://example.com/a.png'>".utf8), limit: 100) == nil)
+    }
+
+    @Test func oversizedStyledRepresentationsFallBackToPlainText() throws {
+        let board = NSPasteboard.withUniqueName()
+        defer { board.releaseGlobally() }
+        board.clearContents()
+        try #require(board.setData(Data(repeating: 0x20, count: ClipboardTextFormats.maxBytes + 1), forType: .html))
+        try #require(board.setString("Huge page", forType: .string))
+        #expect(ClipboardContents.read(from: board) == .text("Huge page"))
+    }
+
+    @Test func copiesFromExcludedAppsAreNeitherRecordedNorShown() throws {
+        let fixture = try Fixture()
+        defer { fixture.cleanUp() }
+        let board = NSPasteboard.withUniqueName()
+        defer { board.releaseGlobally() }
+        var frontmost: String? = "com.example.editor"
+        let history = ClipboardHistory(pasteboard: board, defaults: fixture.defaults, storageURL: fixture.archive,
+                                       frontmostApp: { frontmost })
+        history.setExcluded(true, app: "com.example.passwords")
+        history.setRecording(true)
+        history.setPreviewVisible(true)
+        defer { history.setRecording(false); history.setPreviewVisible(false) }
+
+        frontmost = "com.example.passwords"
+        try #require(ClipboardContents.text("secret").write(to: board))
+        history.sample(allowPrompt: true)
+        #expect(history.entries.isEmpty)
+        #expect(history.timeline.rows.isEmpty)
+
+        frontmost = "com.example.editor"
+        // Sampling the same copy again from another app must not reveal it.
+        history.sample(allowPrompt: true)
+        #expect(history.timeline.rows.isEmpty)
+        try #require(ClipboardContents.text("public").write(to: board))
+        history.sample(allowPrompt: true)
+        #expect(history.entries.map(\.contents) == [.text("public")])
+
+        history.setExcluded(false, app: "com.example.passwords")
+        #expect(history.excludedApps.isEmpty)
+        let reloaded = ClipboardHistory(pasteboard: board, defaults: fixture.defaults, storageURL: fixture.archive)
+        #expect(reloaded.excludedApps.isEmpty)
+    }
+
     @Test func clipboardSearchPublishesOnlyMatchesForTheCurrentQueryAndRows() async throws {
         let text = ClipboardHistory.Row.recorded(.init(copiedAt: .now, contents: .text("Café near home")))
         let file = ClipboardHistory.Row.current(.init(contents: .files([URL(filePath: "/tmp/CAFE.pdf")]), changeCount: 1))
@@ -201,7 +406,7 @@ extension AppKitTests.ClipboardHistoryStoreTests {
             history.sample(allowPrompt: true)
         }
         history.finishSaving()
-        #expect(history.entries.count == ClipboardHistoryStore.maxEntries)
+        #expect(history.entries.count == ClipboardHistoryStore.defaultEntryLimit)
         #expect(history.entries.contains { $0.id == expiredPinned.id && $0.isPinned })
 
         let latestRow = try #require(history.timeline.rows.first { $0.contents == .text("Transient 34") })
@@ -235,7 +440,7 @@ extension AppKitTests.ClipboardHistoryStoreTests {
             let image = Data(repeating: 0, count: ClipboardHistoryStore.maxPayloadBytes - 1)
             originals = [.init(copiedAt: .now, contents: .image(type: "public.png", data: image), isPinned: true)]
         } else {
-            originals = (0..<ClipboardHistoryStore.maxEntries).map {
+            originals = (0..<ClipboardHistoryStore.defaultEntryLimit).map {
                 .init(copiedAt: .now, contents: .text("Pin \($0)"), isPinned: true)
             }
         }

@@ -5,6 +5,18 @@ import UniformTypeIdentifiers
 enum SpotlightFileSearch {
     enum Scope: Equatable, Sendable {
         case recents, tag(String)
+        /// Items below a folder whose file name contains the text.
+        case name(String, in: URL)
+    }
+
+    /// Enough to show that a search is too broad without reading every match on the disk.
+    static let nameMatchLimit = 500
+
+    private static func escaped(_ text: String) -> String {
+        text.replacingOccurrences(of: "\\", with: "\\\\")
+            .replacingOccurrences(of: "\"", with: "\\\"")
+            .replacingOccurrences(of: "*", with: "\\*")
+            .replacingOccurrences(of: "?", with: "\\?")
     }
 
     private static let fallbackRecentsPredicate = """
@@ -56,15 +68,19 @@ enum SpotlightFileSearch {
             MDQuerySetSearchScope(query, [kMDQueryScopeHome] as CFArray, 0)
             return query
         case .tag(let name):
-            let escaped = name.replacingOccurrences(of: "\\", with: "\\\\")
-                .replacingOccurrences(of: "\"", with: "\\\"")
-                .replacingOccurrences(of: "*", with: "\\*")
-                .replacingOccurrences(of: "?", with: "\\?")
-            let predicate = "kMDItemUserTags == \"\(escaped)\""
+            let predicate = "kMDItemUserTags == \"\(escaped(name))\""
             guard let query = MDQueryCreate(nil, predicate as CFString, nil, nil) else {
                 throw CocoaError(.fileReadUnknown)
             }
             MDQuerySetSearchScope(query, [kMDQueryScopeAllIndexed] as CFArray, 0)
+            return query
+        case .name(let text, let folder):
+            let predicate = "kMDItemFSName == \"*\(escaped(text))*\"cd"
+            guard let query = MDQueryCreate(nil, predicate as CFString, nil, nil) else {
+                throw CocoaError(.fileReadUnknown)
+            }
+            MDQuerySetSearchScope(query, [folder.resolvingSymlinksInPath().path] as CFArray, 0)
+            MDQuerySetMaxCount(query, nameMatchLimit)
             return query
         }
     }
@@ -108,7 +124,7 @@ enum SpotlightFileSearch {
             guard includeHidden || !hidden, seen.insert(url).inserted else { return nil }
             let isLink = values[kMDItemContentType as String] as? String == UTType.symbolicLink.identifier
             let isFolder: Bool
-            if case .tag = scope {
+            if scope != .recents {
                 let typeTree = values[kMDItemContentTypeTree as String] as? [String]
                 if !isLink, let typeTree, !typeTree.contains("public.directory") {
                     isFolder = false
@@ -139,7 +155,7 @@ enum SpotlightFileSearch {
                 tags: fileTags
             )
         }
-        guard case .tag = scope else { return files }
+        guard scope != .recents else { return files }
         return files.sorted { first, second in
             if first.isFolder != second.isFolder { return first.isFolder }
             return first.name.localizedStandardCompare(second.name) == .orderedAscending

@@ -222,7 +222,8 @@ struct BrowserPanel: View {
                  releaseSearchFocus: { browser.search.isFocused = false }, onFileDragEnded: onFileDragEnded,
                  columnCustomization: settings.fileListColumnStorage(for: browser.destination))
             .defaultAppStorage(settings.defaults)
-            .id(browser.destination)
+            // Building the list's native table is slow, so the list keeps it for the next folder.
+            .id(listing.displayMode == .list ? nil : browser.destination)
             .id(tabs.active.id)
             .frame(maxWidth: .infinity, maxHeight: .infinity)
             .background(preset.contentColor)
@@ -506,6 +507,19 @@ struct BrowserPanel: View {
                            placeholder: L10n.text("搜尋"), accessibilityLabel: L10n.text("篩選此資料夾"),
                            textSize: panelTextSize, fontStyle: settings.appearance.fontStyle)
                 .frame(maxWidth: .infinity)
+            if browser.isBrowsingFolder, !browser.showsTrash {
+                let includes = browser.searchesSubfolders
+                Button(L10n.text("包含子資料夾"), systemImage: includes ? "folder.fill.badge.plus" : "folder.badge.plus") {
+                    browser.setSearchesSubfolders(!includes)
+                }
+                .labelStyle(.iconOnly)
+                .imageScale(.medium)
+                .font(.system(size: panelIconSize, weight: .regular))
+                .buttonStyle(.plain)
+                .foregroundStyle(includes ? Color.accentColor : .secondary)
+                .help(L10n.text("包含子資料夾"))
+                .accessibilityAddTraits(includes ? .isSelected : [])
+            }
             Button(L10n.text(isEmpty ? "完成" : "清除篩選"), systemImage: "xmark.circle.fill",
                    action: search.clearOrHide)
                 .labelStyle(.iconOnly)

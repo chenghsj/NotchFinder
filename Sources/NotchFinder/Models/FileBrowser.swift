@@ -180,7 +180,7 @@ final class FileBrowser {
         let initial: Destination = switch initialSearch {
         case .recents: .recentItems
         case .tag(let name): .tag(name)
-        case nil: .folder(folder)
+        case .name, nil: .folder(folder)
         }
         destination = initial
         displayMode = settings.displayMode(for: initial)
@@ -217,9 +217,81 @@ final class FileBrowser {
         return chain.reversed()
     }
 
-    deinit { filterTask?.cancel() }
+    /// Matches from folders below the current one, shown after the current folder's own matches.
+    private var subfolderMatches: [FileEntry] = [] {
+        didSet {
+            guard case .folder(let folder) = destination else { return subfolderLocations = [:] }
+            subfolderLocations = subfolderMatches.reduce(into: [:]) {
+                $0[$1.id] = Self.relativeLocation(of: $1.url, in: folder)
+            }
+        }
+    }
+    private var subfolderLocations: [FileEntry.ID: String] = [:]
 
-    var displayedEntries: [FileEntry] { filteredEntries ?? entries }
+    /// Where a subfolder match is, relative to the current folder. Nil for the folder's own items.
+    func subfolderLocation(of entry: FileEntry) -> String? { subfolderLocations[entry.id] }
+
+    /// A tooltip that tells same-named subfolder matches apart.
+    func tooltip(for entry: FileEntry) -> String {
+        subfolderLocation(of: entry).map { "\(entry.name) — \($0)" } ?? entry.name
+    }
+
+    nonisolated static func relativeLocation(of url: URL, in folder: URL) -> String? {
+        let root = canonicalFolderPath(folder)
+        let parent = canonicalFolderPath(url.deletingLastPathComponent())
+        guard parent != root else { return nil }
+        let prefix = root.hasSuffix("/") ? root : root + "/"
+        return parent.hasPrefix(prefix) ? String(parent.dropFirst(prefix.count)) : parent
+    }
+    @ObservationIgnored private var subfolderSearch: (query: String, folder: URL, hidden: Bool)?
+    @ObservationIgnored private var subfolderTask: Task<Void, Never>?
+    var searchesSubfolders: Bool { settings.searchesSubfolders }
+    var terminalApp: String { settings.terminalApp }
+    deinit {
+        filterTask?.cancel()
+        subfolderTask?.cancel()
+    }
+
+    var displayedEntries: [FileEntry] {
+        guard let filteredEntries else { return entries }
+        return subfolderMatches.isEmpty ? filteredEntries : filteredEntries + subfolderMatches
+    }
+
+    func setSearchesSubfolders(_ value: Bool) {
+        guard settings.searchesSubfolders != value else { return }
+        settings.searchesSubfolders = value
+        filterDidChange()
+    }
+
+    private func updateSubfolderSearch(for query: String) {
+        guard !query.isEmpty, settings.searchesSubfolders, !showsTrash, case .folder(let folder) = destination else {
+            subfolderTask?.cancel()
+            subfolderTask = nil
+            subfolderSearch = nil
+            subfolderMatches = []
+            return
+        }
+        // A refresh of the folder keeps the matches already found for the same search.
+        if let subfolderSearch, subfolderSearch == (query, folder, showsHidden) { return }
+        subfolderSearch = (query, folder, showsHidden)
+        subfolderTask?.cancel()
+        subfolderMatches = []
+        let hidden = showsHidden
+        subfolderTask = Task { [weak self] in
+            // Wait for a pause in typing before asking Spotlight.
+            try? await Task.sleep(for: .milliseconds(250))
+            guard !Task.isCancelled,
+                  let found = try? await SpotlightFileSearch.read(in: .name(query, in: folder), includeHidden: hidden),
+                  !Task.isCancelled, let self else { return }
+            let parent = FileBrowser.canonicalFolderPath(folder)
+            // The current folder's own items are already listed by the filter.
+            subfolderMatches = found.filter {
+                FileBrowser.canonicalFolderPath($0.url.deletingLastPathComponent()) != parent
+            }
+            subfolderTask = nil
+            listingRevision &+= 1
+        }
+    }
 
     private func filterDidChange() {
         let wasFiltering = isFiltering
@@ -233,6 +305,7 @@ final class FileBrowser {
         filterTask = nil
         listingRevision &+= 1
         let query = filter.trimmingCharacters(in: .whitespacesAndNewlines)
+        updateSubfolderSearch(for: query)
         guard !query.isEmpty else {
             filteredEntries = nil
             isFiltering = false
@@ -427,7 +500,7 @@ final class FileBrowser {
         guard displayMode == .columns, let column = FileListing.Column(folder: folder, browser: self) else { return }
         let visibleItems = column.matchingIDs(items)
         let child = visibleItems.count == 1
-            ? column.entries.first { visibleItems.contains($0.id) && $0.canExpand }?.url
+            ? column.entries.first { $0.canExpand && visibleItems.contains($0.id) }?.url
             : nil
         activeColumn = folder
         selection = visibleItems
@@ -640,6 +713,10 @@ final class FileBrowser {
                 let stem = (editText as NSString).deletingPathExtension
                 selection = NSRange(location: 0, length: stem.utf16.count)
             }
+        case .renameItems(let items):
+            // Start from the first item's name so a small edit is enough.
+            guard items.count > 1, let first = items.first else { return }
+            editText = first.deletingPathExtension().lastPathComponent
         case .goToFolder:
             if editing != .goToFolder { editText = directory.path }
         case .createTag:
@@ -667,6 +744,9 @@ final class FileBrowser {
             case .rename(let item):
                 let name = try LocalFileOperations.checkedName(editText)
                 updateFiles { try LocalFileOperations.rename(item, to: name) }
+            case .renameItems(let items):
+                let name = try LocalFileOperations.checkedName(editText)
+                updateFiles { try LocalFileOperations.renameNumbered(items, to: name) }
             case .goToFolder:
                 let path = (editText.trimmingCharacters(in: .whitespacesAndNewlines) as NSString).expandingTildeInPath
                 if !path.isEmpty {
@@ -1003,24 +1083,54 @@ final class FileBrowser {
         }
     }
 
+    // Tag names are read separately. Fetching them with the rest costs a lookup for every file.
     private nonisolated static let entryKeys: Set<URLResourceKey> = [
         .isDirectoryKey, .isPackageKey, .isRegularFileKey, .isSymbolicLinkKey, .isAliasFileKey, .hasHiddenExtensionKey,
-        .fileSizeKey, .contentModificationDateKey, .addedToDirectoryDateKey, .tagNamesKey
+        .fileSizeKey, .contentModificationDateKey, .addedToDirectoryDateKey
     ]
 
     private nonisolated static func read(_ folder: URL, includeHidden: Bool) throws -> [FileEntry] {
         let urls = try FileManager.default.contentsOfDirectory(
             at: folder, includingPropertiesForKeys: Array(entryKeys), options: includeHidden ? [] : [.skipsHiddenFiles]
         )
-        var fileKinds: [String: FileEntry.FileKind] = [:]
-        let files = try urls.map { url in
-            try Task.checkCancellation()
-            return readEntry(at: url, fileKinds: &fileKinds)
-        }
-        return files.sorted { first, second in
+        return try readEntries(at: urls).sorted { first, second in
             if first.isFolder != second.isFolder { return first.isFolder }
             return first.name.localizedStandardCompare(second.name) == .orderedAscending
         }
+    }
+
+    /// Reads the entries on every core, since each file costs a few system calls.
+    private nonisolated static func readEntries(at urls: [URL]) throws -> [FileEntry] {
+        let batch = 256
+        // Cancellation is only visible on this thread, so it is checked between groups of batches.
+        let group = batch * 16
+        var files: [FileEntry] = []
+        files.reserveCapacity(urls.count)
+        var fileKinds: [String: FileEntry.FileKind] = [:]
+        for groupStart in stride(from: 0, to: urls.count, by: group) {
+            try Task.checkCancellation()
+            let groupEnd = min(urls.count, groupStart + group)
+            let batches = (groupEnd - groupStart + batch - 1) / batch
+            let knownKinds = fileKinds
+            var parts = [(entries: [FileEntry], kinds: [String: FileEntry.FileKind])](
+                repeating: ([], [:]), count: batches
+            )
+            parts.withUnsafeMutableBufferPointer { parts in
+                // Each batch writes only its own element.
+                nonisolated(unsafe) let parts = parts
+                DispatchQueue.concurrentPerform(iterations: batches) { index in
+                    let start = groupStart + index * batch
+                    var kinds = knownKinds
+                    let entries = urls[start..<min(groupEnd, start + batch)].map { readEntry(at: $0, fileKinds: &kinds) }
+                    parts[index] = (entries, kinds)
+                }
+            }
+            for part in parts {
+                files.append(contentsOf: part.entries)
+                fileKinds.merge(part.kinds) { known, _ in known }
+            }
+        }
+        return files
     }
 
     nonisolated static func readEntry(at url: URL) -> FileEntry {
@@ -1058,7 +1168,7 @@ final class FileBrowser {
         } else {
             name = (try? url.resourceValues(forKeys: [.localizedNameKey]).localizedName) ?? filename
         }
-        let tagNames = values?.tagNames ?? []
+        let tagNames = FinderTags.tagNames(of: url, isSymbolicLink: values?.isSymbolicLink == true)
         let fileTags = tagNames.isEmpty ? [] : FinderTags.readFileTags(at: url, knownNames: tagNames)
         return FileEntry(
             url: url,

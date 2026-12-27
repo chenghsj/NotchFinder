@@ -327,11 +327,32 @@ final class NotchController: NSObject {
             let trigger = NotchGeometry.trigger(frame: screen.frame, visibleFrame: screen.visibleFrame, notch: notch)
             return Display(screen: screen, notch: notch, trigger: trigger)
         }
-        if currentDisplay != nil {
-            showPanel()
+        if let current = currentDisplay {
+            // Keep the panel where it is and leave its hover session alone. Presenting it again
+            // would move it to the pointer's display and make it wait for the pointer to enter.
+            let pointer = NSEvent.mouseLocation
+            let index = Self.displayIndex(
+                keeping: current.screen.displayID, among: displays.map(\.screen.displayID),
+                pointerIndex: displays.firstIndex { $0.screen.frame.contains(pointer) }
+            )
+            guard let index, let panel else { return dismiss(suppressUntilExit: false, animated: false) }
+            currentDisplay = displays[index]
+            if position(panel, on: displays[index], requestedSize: preferredPanelSize) {
+                panel.animatedContent.setExpanded(true, animated: false) { [weak self] in
+                    self?.browser.enableFileIcons()
+                }
+            }
         } else {
             visibility.didHide(suppressUntilExit: false)
         }
+    }
+
+    /// Picks where a visible panel belongs after the displays change: its own display, else the pointer's, else the first.
+    nonisolated static func displayIndex(keeping current: CGDirectDisplayID?, among displays: [CGDirectDisplayID?],
+                                         pointerIndex: Int?) -> Int? {
+        if let current, let index = displays.firstIndex(of: current) { return index }
+        if let pointerIndex, displays.indices.contains(pointerIndex) { return pointerIndex }
+        return displays.isEmpty ? nil : 0
     }
 
     func updateHover(at pointer: NSPoint) {
@@ -657,6 +678,7 @@ final class NotchController: NSObject {
         case .reveal: browser.revealInFinder(selection)
         case .rename:
             if !browser.showsTrash, selection.count == 1, let item = selection.first { startEditing(.rename(item)) }
+            else if case let items = browser.batchRenameTargets(selection), !items.isEmpty { startEditing(.renameItems(items)) }
         case .newFolder:
             if !browser.showsTrash { startEditing(.createFolder) }
         case .newTag:
@@ -838,5 +860,12 @@ final class NotchController: NSObject {
             }
         }
         return panel
+    }
+}
+
+private extension NSScreen {
+    /// Stays the same for a display while AppKit replaces its NSScreen object.
+    var displayID: CGDirectDisplayID? {
+        (deviceDescription[NSDeviceDescriptionKey("NSScreenNumber")] as? NSNumber)?.uint32Value
     }
 }

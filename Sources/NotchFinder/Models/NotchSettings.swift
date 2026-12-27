@@ -197,6 +197,10 @@ final class NotchSettings {
             showsHiddenItemsDidChange?(showsHiddenItems)
         }
     }
+    var searchesSubfolders: Bool { didSet { defaults.set(searchesSubfolders, forKey: "searchesSubfolders") } }
+    static let systemTerminal = "com.apple.Terminal"
+    /// The bundle identifier of the app that Open in Terminal uses.
+    var terminalApp: String { didSet { defaults.set(terminalApp, forKey: "terminalApp") } }
     var hoverDelay: Double { didSet { defaults.set(hoverDelay, forKey: "hoverDelay") } }
     var autoHide: Bool { didSet { defaults.set(autoHide, forKey: "autoHide") } }
     var hideDelay: Double { didSet { defaults.set(hideDelay, forKey: "hideDelay") } }
@@ -276,6 +280,8 @@ final class NotchSettings {
         allowsAgentAccess = defaults.bool(forKey: "allowsAgentAccess")
         hoverEnabled = defaults.object(forKey: "hoverEnabled") as? Bool ?? true
         showsHiddenItems = defaults.bool(forKey: "showsHiddenItems")
+        searchesSubfolders = defaults.bool(forKey: "searchesSubfolders")
+        terminalApp = defaults.string(forKey: "terminalApp") ?? Self.systemTerminal
         hoverDelay = Self.delay(defaults.object(forKey: "hoverDelay"), fallback: 0.15)
         autoHide = defaults.object(forKey: "autoHide") as? Bool ?? true
         hideDelay = Self.delay(defaults.object(forKey: "hideDelay"), fallback: 0.24)
