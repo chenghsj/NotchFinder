@@ -4,6 +4,10 @@ import SwiftUI
 struct AboutSettingsView: View {
     private static let appIcon = NSWorkspace.shared.icon(forFile: Bundle.main.bundlePath)
 
+    @Bindable var settings: NotchSettings
+    let updates: AppUpdates
+    let uninstall: () throws -> Void
+
     private let bundle = Bundle.main
 
     private var appName: String {
@@ -16,28 +20,45 @@ struct AboutSettingsView: View {
         let repository = GitHubRelease.repositoryURL
         Form {
             Section {
-                VStack(spacing: 6) {
+                HStack(spacing: 14) {
                     Image(nsImage: Self.appIcon)
                         .resizable()
                         .scaledToFit()
-                        .frame(width: 120, height: 120)
+                        .frame(width: 64, height: 64)
                         .accessibilityHidden(true)
-                    Text(verbatim: appName)
-                        .font(.title.weight(.semibold))
-                    if let version = bundle.object(forInfoDictionaryKey: "CFBundleShortVersionString") as? String {
-                        Text(L10n.text("版本 %@", version))
-                            .font(.callout)
-                            .foregroundStyle(.secondary)
-                            .textSelection(.enabled)
-                    }
-                    if let copyright = bundle.object(forInfoDictionaryKey: "NSHumanReadableCopyright") as? String {
-                        Text(verbatim: copyright)
-                            .font(.caption)
-                            .foregroundStyle(.secondary)
+                    VStack(alignment: .leading, spacing: 3) {
+                        Text(verbatim: appName)
+                            .font(.title2.weight(.semibold))
+                        if let version = bundle.object(forInfoDictionaryKey: "CFBundleShortVersionString") as? String {
+                            Text(L10n.text("版本 %@", version))
+                                .font(.callout)
+                                .foregroundStyle(.secondary)
+                                .textSelection(.enabled)
+                        }
+                        if let copyright = bundle.object(forInfoDictionaryKey: "NSHumanReadableCopyright") as? String {
+                            Text(verbatim: copyright)
+                                .font(.caption)
+                                .foregroundStyle(.secondary)
+                        }
                     }
                 }
-                .frame(maxWidth: .infinity)
-                .padding(.vertical, 10)
+                .padding(.vertical, 4)
+            }
+
+            Section {
+                Toggle(L10n.text("自動檢查更新"), isOn: $settings.checksForUpdates)
+                Toggle(L10n.text("自動下載並安裝更新"), isOn: $settings.automaticallyUpdates)
+                    .disabled(!settings.checksForUpdates)
+                Button(updates.manualCheckTitle, action: updates.checkManually)
+                    .disabled(updates.manualCheckUnavailable)
+            } header: {
+                Text(L10n.text("軟體更新"))
+            } footer: {
+                if settings.updateReadyToInstall {
+                    Text(L10n.text("更新已就緒，退出 Notch Finder 後安裝。"))
+                } else if settings.installsUpdatesOnQuit {
+                    Text(L10n.text("下載並驗證更新後，等你退出 Notch Finder 再安裝。"))
+                }
             }
 
             Section {
@@ -56,6 +77,8 @@ struct AboutSettingsView: View {
                     }
                 }
             }
+
+            UninstallSettingsView(uninstall: uninstall)
         }
         .formStyle(.grouped)
     }

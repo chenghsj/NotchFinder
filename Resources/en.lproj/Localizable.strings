@@ -117,7 +117,6 @@
 "尺寸" = "Dimensions";
 "展開「%@」" = "Expand “%@”";
 "展開前停留" = "Delay Before Opening";
-"工具" = "Tools";
 "已安裝「%@」，安裝磁碟清理未完成：%@" = "Installed “%@”. Installer cleanup failed: %@";
 "已複製" = "Copied";
 "已複製，可用 ⌘V 貼上" = "Copied. Press ⌘V to paste.";
@@ -310,7 +309,6 @@
 "無法讀取拖放的檔案" = "Couldn’t read the dropped files";
 
 "解除安裝" = "Uninstall";
-"解除安裝…" = "Uninstall…";
 "解除安裝 Notch Finder？" = "Uninstall Notch Finder?";
 "Notch Finder 將結束並移到垃圾桶，同時移除下列項目。" = "Notch Finder will quit and move to the Trash. The following items will also be removed.";
 "登入項目" = "Login item";
@@ -420,3 +418,18 @@
 "終端機" = "Terminal";
 "在終端機開啟時使用" = "Open in Terminal Uses";
 "還原" = "Reset";
+"你自訂的快捷鍵都會改回預設值。" = "Your custom shortcuts will all return to their defaults.";
+"全域" = "Global";
+"導覽" = "Navigation";
+"恢復預設快捷鍵…" = "Reset Keyboard Shortcuts…";
+"恢復預設快捷鍵？" = "Reset Keyboard Shortcuts?";
+"所有記錄都會移除，包含釘選的項目。" = "All history will be removed, including pinned items.";
+"檔案存取" = "File Access";
+"沒有符合的指令" = "No Matching Commands";
+"篩選指令" = "Filter Commands";
+"清除剪貼簿記錄？" = "Clear Clipboard History?";
+"清除記錄…" = "Clear History…";
+"解除安裝 Notch Finder…" = "Uninstall Notch Finder…";
+"選取項目" = "Selection";
+"面板" = "Panel";
+"顯示方式" = "View";

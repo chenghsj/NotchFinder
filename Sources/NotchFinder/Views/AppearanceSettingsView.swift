@@ -3,8 +3,6 @@ import SwiftUI
 struct AppearanceSettingsView: View {
     @Environment(\.colorScheme) private var colorScheme
     @Bindable var settings: NotchSettings
-    var restoreSize: () -> Void
-    var saveSize: () -> Void
 
     var body: some View {
         Form {
@@ -39,15 +37,6 @@ struct AppearanceSettingsView: View {
                     ForEach(FileDisplaySize.allCases, id: \.self) { size in Text(size.title).tag(size) }
                 }
                 .pickerStyle(.segmented)
-            }
-            Section {
-                Toggle(L10n.text("記住最後使用的尺寸"), isOn: $settings.remembersSize)
-                    .onChange(of: settings.remembersSize) { _, value in if value { saveSize() } }
-                Button(L10n.text("恢復預設尺寸"), action: restoreSize)
-            } header: {
-                Text(L10n.text("面板大小"))
-            } footer: {
-                Text(L10n.text("關閉後，面板下次展開時會使用預設尺寸。"))
             }
         }
         .formStyle(.grouped)

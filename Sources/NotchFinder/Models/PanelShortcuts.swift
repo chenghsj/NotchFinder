@@ -64,6 +64,36 @@ struct KeyShortcut: Codable, Equatable {
     }
 }
 
+/// How the shortcut settings group commands. Every command belongs to exactly one group.
+enum PanelCommandGroup: CaseIterable {
+    case global, panel, navigation, view, tabs, items, fileOperations
+
+    var title: String {
+        switch self {
+        case .global: L10n.text("全域")
+        case .panel: L10n.text("面板")
+        case .navigation: L10n.text("導覽")
+        case .view: L10n.text("顯示方式")
+        case .tabs: L10n.text("分頁")
+        case .items: L10n.text("選取項目")
+        case .fileOperations: L10n.text("檔案操作")
+        }
+    }
+
+    var commands: [PanelCommand] {
+        switch self {
+        case .global: PanelCommand.globalCommands
+        case .panel: [.settings, .close, .pin]
+        case .navigation: [.back, .forward, .parent, .goToFolder, .filter, .reload]
+        case .view: [.showIcons, .showList, .showColumns, .showGallery, .toggleHidden]
+        case .tabs: [.newTab, .closeTab, .nextTab, .previousTab]
+        case .items: [.open, .preview, .getInfo, .reveal, .selectAll, .copyPath]
+        case .fileOperations:
+            [.copy, .paste, .moveHere, .duplicate, .rename, .newFolder, .newTag, .trash, .deleteImmediately, .undo, .redo]
+        }
+    }
+}
+
 enum PanelCommand: String, CaseIterable {
     case togglePanel, openClipboard, settings, close, pin, back, forward, parent, goToFolder, filter, reload, toggleHidden
     case open, preview, getInfo, selectAll, copy, paste, duplicate, copyPath, reveal, rename, newFolder, newTag, trash, deleteImmediately
@@ -203,7 +233,11 @@ final class PanelShortcuts {
         recording = command
     }
 
-    func cancelRecording() { recording = nil }
+    /// Also drops the error of the attempt, which is shown on the row being recorded.
+    func cancelRecording() {
+        if recording != nil { error = nil }
+        recording = nil
+    }
 
     func installInitialGlobals() {
         unavailableGlobals = Set(PanelCommand.globalCommands.filter { command in
