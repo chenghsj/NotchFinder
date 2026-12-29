@@ -17,6 +17,10 @@ struct SidebarPreferencesView: View {
                     Label(L10n.text("最近項目"), systemImage: "clock")
                 }
                 .toggleStyle(.checkbox)
+                Toggle(isOn: $settings.showsClipboardInSidebar) {
+                    Label(L10n.text("剪貼簿"), systemImage: "clipboard")
+                }
+                .toggleStyle(.checkbox)
             }
             Section(L10n.text("喜好項目")) {
                 ForEach(locations.builtInFavorites, content: locationToggle)
@@ -60,12 +64,6 @@ struct SidebarPreferencesView: View {
                     }
                 }
                 .padding(.top, 2)
-            }
-            Section(L10n.text("工具")) {
-                Toggle(isOn: $settings.showsClipboardInSidebar) {
-                    Label(L10n.text("剪貼簿"), systemImage: "clipboard")
-                }
-                .toggleStyle(.checkbox)
             }
         }
         .formStyle(.grouped)

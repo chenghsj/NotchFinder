@@ -583,17 +583,7 @@ final class NotchPanel: NSPanel, FilePreviewWindows, @preconcurrency QLPreviewPa
 
     private func handleKeyDown(_ event: NSEvent) -> Bool {
         if keyAction?(event, isEditingText) == true { return true }
-        // The menu bar app has no Edit menu to forward these to the field editor.
-        guard let editor = firstResponder as? NSTextView, editor.isFieldEditor, !editor.hasMarkedText(),
-              event.modifierFlags.intersection([.command, .control, .option, .shift]) == .command else { return false }
-        switch event.charactersIgnoringModifiers?.lowercased() {
-        case "a": editor.selectAll(nil)
-        case "c": editor.copy(nil)
-        case "v": editor.paste(nil)
-        case "x": editor.cut(nil)
-        default: return false
-        }
-        return true
+        return performFieldEditorShortcut(event)
     }
 
     override func performKeyEquivalent(with event: NSEvent) -> Bool {

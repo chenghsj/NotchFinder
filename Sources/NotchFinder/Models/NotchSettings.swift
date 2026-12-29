@@ -107,7 +107,19 @@ enum FileDisplaySize: String, CaseIterable {
 }
 
 enum PreferencesPage: String, CaseIterable {
-    case triggers, appearance, sidebar, browsing, clipboard, shortcuts, about, uninstall
+    case triggers, appearance, browsing, sidebar, clipboard, shortcuts, permissions, about
+
+    /// The sidebar groups, in the same order as `allCases`.
+    static let groups: [[Self]] = [
+        [.triggers, .appearance],
+        [.browsing, .sidebar, .clipboard, .shortcuts],
+        [.permissions, .about],
+    ]
+
+    /// Uninstall used to be a page of its own and now sits at the end of About.
+    init?(saved: String) {
+        self.init(rawValue: saved == "uninstall" ? Self.about.rawValue : saved)
+    }
 }
 
 @MainActor
@@ -286,7 +298,7 @@ final class NotchSettings {
         autoHide = defaults.object(forKey: "autoHide") as? Bool ?? true
         hideDelay = Self.delay(defaults.object(forKey: "hideDelay"), fallback: 0.24)
         animation = defaults.string(forKey: "panelAnimation").flatMap(PanelAnimationSpeed.init(rawValue:)) ?? .standard
-        preferencesPage = defaults.string(forKey: "preferencesPage").flatMap(PreferencesPage.init(rawValue:)) ?? .triggers
+        preferencesPage = defaults.string(forKey: "preferencesPage").flatMap(PreferencesPage.init(saved:)) ?? .triggers
         if let savedSize = defaults.string(forKey: "interfaceSize").flatMap(FileDisplaySize.init(rawValue:)) {
             interfaceSize = savedSize
         } else {

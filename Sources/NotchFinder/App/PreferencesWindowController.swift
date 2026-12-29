@@ -10,7 +10,7 @@ final class PreferencesWindowController: NSObject, NSWindowDelegate {
     private let updates: AppUpdates
     private let uninstall: () throws -> Void
     var onWindowDidLeaveForeground: (() -> Void)?
-    private var preferredContentSize = NSSize(width: 680, height: 460)
+    private var preferredContentSize = NSSize(width: 720, height: 520)
 
     init(settings: NotchSettings, shortcuts: PanelShortcuts, controller: NotchController, updates: AppUpdates,
          uninstall: @escaping () throws -> Void) {
@@ -65,8 +65,8 @@ final class PreferencesWindowController: NSObject, NSWindowDelegate {
         let limit = available.map { window.contentRect(forFrameRect: $0).size }
         let maximumWidth = limit?.width ?? .greatestFiniteMagnitude
         let maximumHeight = limit?.height ?? .greatestFiniteMagnitude
-        window.contentMinSize = NSSize(width: min(630 * scale, maximumWidth),
-                                       height: min(400 * scale, maximumHeight))
+        window.contentMinSize = NSSize(width: min(640 * scale, maximumWidth),
+                                       height: min(440 * scale, maximumHeight))
         let size = NSSize(width: min(preferredContentSize.width * scale, maximumWidth),
                           height: min(preferredContentSize.height * scale, maximumHeight))
         var frame = window.frameRect(forContentRect: NSRect(origin: .zero, size: size))
@@ -132,13 +132,31 @@ final class PreferencesWindowController: NSObject, NSWindowDelegate {
     }
 }
 
+extension NSWindow {
+    /// Runs ⌘A, ⌘C, ⌘V, and ⌘X in the text field being edited.
+    /// The menu bar app has no Edit menu to forward these to the field editor.
+    func performFieldEditorShortcut(_ event: NSEvent) -> Bool {
+        guard event.type == .keyDown,
+              let editor = firstResponder as? NSTextView, editor.isFieldEditor, !editor.hasMarkedText(),
+              event.modifierFlags.intersection([.command, .control, .option, .shift]) == .command else { return false }
+        switch event.charactersIgnoringModifiers?.lowercased() {
+        case "a": editor.selectAll(nil)
+        case "c": editor.copy(nil)
+        case "v": editor.paste(nil)
+        case "x": editor.cut(nil)
+        default: return false
+        }
+        return true
+    }
+}
+
 @MainActor
 private final class PreferencesWindow: NSWindow {
     var capture: ((NSEvent) -> Bool)?
 
     override func performKeyEquivalent(with event: NSEvent) -> Bool {
         if capture?(event) == true { return true }
-        return super.performKeyEquivalent(with: event)
+        return performFieldEditorShortcut(event) || super.performKeyEquivalent(with: event)
     }
 
     override func sendEvent(_ event: NSEvent) {

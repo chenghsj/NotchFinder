@@ -29,7 +29,7 @@ enum AgentCLI {
         do { descriptor = try AgentSocket.connect(to: url) }
         catch let error as POSIXError where error.code == .ENOENT || error.code == .ECONNREFUSED {
             throw AgentFailure("Notch Finder is not accepting agent commands. "
-                + "Ask the user to open it and turn on Settings > General > Allow Agent Control")
+                + "Ask the user to open it and turn on Settings > Permissions > Allow Agent Control")
         }
         defer { close(descriptor) }
         try AgentSocket.writeLine(JSONEncoder().encode(request), to: descriptor)

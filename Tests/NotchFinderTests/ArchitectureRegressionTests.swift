@@ -2779,6 +2779,21 @@ extension AppKitTests.ArchitectureRegressionTests {
         #expect(NotchSettings(defaults: fixture.defaults).preferencesPage == .triggers)
     }
 
+    @Test func savedUninstallPageOpensAboutWhereUninstallNowLives() throws {
+        let fixture = try TestWorkspace()
+        defer { fixture.cleanUp() }
+        fixture.defaults.set("uninstall", forKey: "preferencesPage")
+        #expect(NotchSettings(defaults: fixture.defaults).preferencesPage == .about)
+    }
+
+    @Test func settingsGroupsListEveryPageAndShortcutOnce() {
+        #expect(PreferencesPage.groups.flatMap { $0 } == PreferencesPage.allCases)
+
+        let grouped = PanelCommandGroup.allCases.flatMap(\.commands)
+        #expect(grouped.count == PanelCommand.allCases.count)
+        #expect(Set(grouped) == Set(PanelCommand.allCases))
+    }
+
     @Test func preferencesPlacementUsesAvailableSpaceOnPanelDisplay() {
         let display = CGRect(x: -2_000, y: 50, width: 2_000, height: 1_000)
         let size = CGSize(width: 680, height: 480)
