@@ -265,6 +265,21 @@ enum FinderTags {
         }
     }
 
+    /// Applies the change from `old` to `new` to a file's current tags, leaving alone what was edited elsewhere since.
+    static func replacing(_ old: [FileTag], with new: [FileTag], in current: [FileTag]) -> [FileTag] {
+        guard current != old else { return new }
+        func colors(_ tags: [FileTag]) -> [String: FinderTagColor] {
+            Dictionary(tags.map { ($0.name, $0.color) }) { first, _ in first }
+        }
+        let before = colors(old), after = colors(new), present = colors(current)
+        let kept = current.compactMap { tag -> FileTag? in
+            guard let oldColor = before[tag.name] else { return tag }
+            guard let newColor = after[tag.name] else { return nil }
+            return tag.color == oldColor ? FileTag(name: tag.name, color: newColor) : tag
+        }
+        return kept + new.filter { before[$0.name] == nil && present[$0.name] == nil }
+    }
+
     static func folderColor(for url: URL, fallbackColors: [String: FinderTagColor] = [:]) -> FinderTagColor? {
         let values = try? url.resourceValues(forKeys: [.isDirectoryKey, .isPackageKey, .tagNamesKey])
         guard values?.isDirectory == true, values?.isPackage != true,

@@ -84,13 +84,36 @@ final class ClipboardPaste {
         }
 
         private static func postPaste(to pid: pid_t) -> Bool {
-            guard let down = CGEvent(keyboardEventSource: nil, virtualKey: CGKeyCode(kVK_ANSI_V), keyDown: true),
-                  let up = CGEvent(keyboardEventSource: nil, virtualKey: CGKeyCode(kVK_ANSI_V), keyDown: false) else { return false }
+            guard let key = pasteKey(),
+                  let down = CGEvent(keyboardEventSource: nil, virtualKey: key, keyDown: true),
+                  let up = CGEvent(keyboardEventSource: nil, virtualKey: key, keyDown: false) else { return false }
             down.flags = .maskCommand
             up.flags = .maskCommand
             down.postToPid(pid)
             up.postToPid(pid)
             return true
+        }
+
+        private static func pasteKey() -> CGKeyCode? {
+            guard let source = TISCopyCurrentKeyboardLayoutInputSource()?.takeRetainedValue(),
+                  let layout = TISGetInputSourceProperty(source, kTISPropertyUnicodeKeyLayoutData) else { return CGKeyCode(kVK_ANSI_V) }
+            return ClipboardPaste.pasteKey(in: Unmanaged<CFData>.fromOpaque(layout).takeUnretainedValue() as Data)
+        }
+    }
+
+    /// The key that types ⌘V in a keyboard layout. On Dvorak, for example, the key labeled V on a US keyboard types ⌘K.
+    static func pasteKey(in layout: Data) -> CGKeyCode? {
+        layout.withUnsafeBytes { bytes in
+            guard let layout = bytes.baseAddress?.assumingMemoryBound(to: UCKeyboardLayout.self) else { return nil }
+            func types(_ key: CGKeyCode) -> String? {
+                var deadKeys: UInt32 = 0, length = 0
+                var characters = [UniChar](repeating: 0, count: 4)
+                let status = UCKeyTranslate(layout, key, UInt16(kUCKeyActionDown), UInt32(cmdKey >> 8), UInt32(LMGetKbdType()),
+                                            OptionBits(kUCKeyTranslateNoDeadKeysMask), &deadKeys, characters.count, &length, &characters)
+                return status == noErr ? String(utf16CodeUnits: characters, count: length).lowercased() : nil
+            }
+            let usual = CGKeyCode(kVK_ANSI_V)
+            return types(usual) == "v" ? usual : (0..<128).first { types($0) == "v" }
         }
     }
 

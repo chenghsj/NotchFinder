@@ -64,7 +64,9 @@ struct FileList: View {
     private func fileRow(_ entry: FileEntry, stripe: NSColor? = nil) -> some View {
         let destination = browser.destination
         let expanded = browser.isExpandedInList(entry.url)
-        return FileRow(entry: entry, location: browser.subfolderLocation(of: entry), depth: listing.depth(of: entry.id), interfaceSize: settings.interfaceSize,
+        let depth = listing.depth(of: entry.id)
+        // A match shown under its expanded folder needs no location.
+        return FileRow(entry: entry, location: depth == 0 ? browser.subfolderLocation(of: entry) : nil, depth: depth, interfaceSize: settings.interfaceSize,
                        loadsFileIcon: browser.fileIconsEnabled, fontDesign: settings.appearance.fontStyle.design,
                        canExpand: entry.canExpand,
                        expanded: expanded,
@@ -208,7 +210,7 @@ struct FileList: View {
             case .tag: "無法讀取標籤結果"
             }
             message(L10n.text(title), detail: error, symbol: "exclamationmark.circle")
-        } else if browser.isLoading || browser.isFiltering {
+        } else if browser.isLoading || browser.isAwaitingMatches {
             let title = switch browser.destination {
             case .folder: "正在讀取資料夾"
             case .recentItems: "正在讀取最近項目"

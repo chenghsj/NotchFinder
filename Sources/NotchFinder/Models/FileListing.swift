@@ -12,7 +12,7 @@ struct FileListing: Equatable {
 
         @MainActor
         init?(folder: URL?, browser: FileBrowser, order: ([FileEntry]) -> [FileEntry] = { $0 }) {
-            guard !browser.isFiltering else { return nil }
+            guard !browser.isAwaitingMatches else { return nil }
             if let folder {
                 guard let folderIndex = browser.columnPath.firstIndex(of: folder) else { return nil }
                 index = folderIndex + 1
@@ -45,23 +45,23 @@ struct FileListing: Equatable {
         let childrenByFolder: [URL: [FileEntry]]
         let overlappingRoots: Bool
 
+        /// Spotlight can return both a folder and an item visible inside that folder. Keeps only the folder.
+        func topLevel(of roots: [FileEntry]) -> [FileEntry] {
+            guard overlappingRoots, !expanded.isEmpty else { return roots }
+            var nested: Set<URL> = []
+            func collectChildren(of folder: URL) {
+                guard expanded.contains(folder), let children = childrenByFolder[folder] else { return }
+                for child in children where nested.insert(child.id).inserted {
+                    if child.canExpand { collectChildren(of: child.id) }
+                }
+            }
+            for root in roots where root.canExpand { collectChildren(of: root.id) }
+            return roots.filter { !nested.contains($0.id) }
+        }
+
         func rows(from roots: [FileEntry], orderChildren: ([FileEntry]) -> [FileEntry] = { $0 },
                   record: (URL, Int, Int) -> Void = { _, _, _ in }) -> [FileEntry] {
             guard !expanded.isEmpty else { return roots }
-            var topLevel = roots
-            if overlappingRoots {
-                // Spotlight can return both a folder and an item visible inside that folder.
-                var nested: Set<URL> = []
-                func collectChildren(of folder: URL) {
-                    guard expanded.contains(folder), let children = childrenByFolder[folder] else { return }
-                    for child in children where nested.insert(child.id).inserted {
-                        if child.canExpand { collectChildren(of: child.id) }
-                    }
-                }
-                for root in roots where root.canExpand { collectChildren(of: root.id) }
-                topLevel.removeAll { nested.contains($0.id) }
-            }
-
             var result: [FileEntry] = []
             func append(_ entries: [FileEntry], depth: Int) {
                 for entry in entries {
@@ -73,7 +73,7 @@ struct FileListing: Equatable {
                     record(entry.id, depth, result.count - index)
                 }
             }
-            append(topLevel, depth: 0)
+            append(topLevel(of: roots), depth: 0)
             return result
         }
     }
@@ -102,7 +102,7 @@ struct FileListing: Equatable {
     init(browser: FileBrowser, settings: NotchSettings, inDisplayOrder: Bool = true) {
         build = Self.nextBuild()
         displayMode = browser.displayMode
-        if browser.isFiltering {
+        if browser.isAwaitingMatches {
             entries = []
             groups = nil
             columns = []
@@ -149,7 +149,7 @@ struct FileListing: Equatable {
             columns = folders.compactMap { Column(folder: $0, browser: browser, order: ordered) }
             groups = nil
             let visible = columns.flatMap(\.entries)
-            if case .tag = browser.destination, columns.count > 1 {
+            if browser.outline.overlappingRoots, columns.count > 1 {
                 var seen: Set<URL> = []
                 entries = visible.filter { seen.insert($0.id).inserted }
             } else {
@@ -170,7 +170,8 @@ struct FileListing: Equatable {
                 }
             }
             if inDisplayOrder && browser.groupsFilesByAddedDate {
-                let dateGroups = FileDateGroup.byDateAdded(roots).map {
+                // A folder and an item inside it can fall into different groups.
+                let dateGroups = FileDateGroup.byDateAdded(outline.topLevel(of: roots)).map {
                     FileDateGroup(title: $0.title, entries: rows($0.entries))
                 }
                 groups = dateGroups

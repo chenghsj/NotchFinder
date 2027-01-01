@@ -1,5 +1,6 @@
 import AVFoundation
 import AppKit
+import Carbon
 import Foundation
 import SwiftUI
 import Testing
@@ -286,6 +287,113 @@ extension AppKitTests.FinderFeaturesTests {
         await index.update([new, kept])
         browser.reload()
         try await waitUntil { names() == ["report-new.txt", "report-kept.txt"] }
+    }
+
+    @Test func undoingTagChangesKeepsTagsEditedElsewhere() async throws {
+        let fixture = try FeatureTestWorkspace()
+        defer { fixture.cleanUp() }
+        let file = fixture.directory.appending(path: "Tagged.txt")
+        try Data([1]).write(to: file)
+        let client = FileTag(name: "Client", color: .none), todo = FileTag(name: "Todo", color: .none)
+        let urgent = FileTag(name: "Urgent", color: .red)
+        func tags() -> Set<FileTag> { Set(FinderTags.readFileTags(at: file)) }
+        func check(from original: [FileTag], _ change: @escaping @Sendable () throws -> [FileReversal],
+                   elsewhere: [FileTag], undone: Set<FileTag>, redone: Set<FileTag>) async throws {
+            let history = FileOperationHistory()
+            try FinderTags.writeFileTags(original, to: file)
+            _ = await history.perform(change)
+            try FinderTags.writeFileTags(elsewhere, to: file)
+            _ = await history.replay(.undo)
+            #expect(tags() == undone)
+            _ = await history.replay(.redo)
+            #expect(tags() == redone)
+            _ = await history.replay(.undo)
+            #expect(tags() == undone)
+        }
+        // Another app adds Client after the change in the panel.
+        try await check(from: [], { try LocalFileOperations.addTag(todo, to: [file]) },
+                        elsewhere: [todo, client], undone: [client], redone: [client, todo])
+        try await check(from: [todo], { try LocalFileOperations.removeTag(named: "Todo", from: [file]) },
+                        elsewhere: [client], undone: [client, todo], redone: [client])
+        try await check(from: [todo, urgent], { try LocalFileOperations.clearTags(on: [file]) },
+                        elsewhere: [client], undone: [client, todo, urgent], redone: [client])
+        // With nothing edited elsewhere, the exact earlier tags return.
+        try await check(from: [urgent, todo], { try LocalFileOperations.clearTags(on: [file]) },
+                        elsewhere: [], undone: [urgent, todo], redone: [])
+    }
+
+    @Test func changedTagColorsMergeByName() {
+        let red = FileTag(name: "Work", color: .red), blue = FileTag(name: "Work", color: .blue)
+        let green = FileTag(name: "Work", color: .green), other = FileTag(name: "Other", color: .none)
+        #expect(FinderTags.replacing([blue], with: [red], in: [blue, other]) == [red, other])
+        // A color picked elsewhere since then stays.
+        #expect(FinderTags.replacing([blue], with: [red], in: [green, other]) == [green, other])
+        #expect(FinderTags.replacing([red], with: [], in: [other]) == [other])
+    }
+
+    @Test func subfolderMatchInsideAnExpandedFolderIsListedOnce() async throws {
+        let fixture = try FeatureTestWorkspace()
+        defer { fixture.cleanUp() }
+        let folder = try fixture.createFolder("Report")
+        let inner = folder.appending(path: "Report Archive", directoryHint: .isDirectory)
+        try FileManager.default.createDirectory(at: inner, withIntermediateDirectories: true)
+        for parent in [(folder, "Report.txt"), (inner, "Report deep.txt")] { try Data([1]).write(to: parent.0.appending(path: parent.1)) }
+        // Read the folders for the same URLs as in the list.
+        let found = try await FileBrowser.readContents(of: folder, includeHidden: false)
+            + FileBrowser.readContents(of: inner, includeHidden: false)
+        let index = SearchIndex(found.map(\.url))
+        var source = BrowserContentRefresh.Source.live
+        source.searchNames = { _, _ in try await index.search() }
+        let settings = NotchSettings(defaults: fixture.defaults)
+        settings.searchesSubfolders = true
+        let browser = FileBrowser(initialDirectory: fixture.directory, settings: settings, contentSource: source)
+        browser.reload()
+        try await waitUntil { browser.entries.count == 1 }
+        browser.setDisplayMode(.list)
+        browser.filter = "Report"
+        try await waitUntil { browser.displayedEntries.count == 4 }
+        func entry(_ name: String) throws -> FileEntry {
+            try #require(browser.displayedEntries.first { $0.url.lastPathComponent == name })
+        }
+        func names(_ entries: [FileEntry]) -> [String] { entries.map(\.url.lastPathComponent).sorted() }
+
+        // A folder found in a subfolder expands too, and stays expanded through a refresh.
+        let archive = try entry("Report Archive")
+        browser.toggleExpansion(of: archive, animateLayout: false)
+        try await waitUntil { browser.expandedFolders[archive.id]?.count == 1 }
+        browser.reload()
+        try await waitUntil { !browser.isLoading }
+        #expect(browser.isExpandedInList(archive.url))
+        #expect(names(browser.listing.entries) == ["Report", "Report Archive", "Report deep.txt", "Report.txt"])
+
+        let report = try entry("Report")
+        browser.toggleExpansion(of: report, animateLayout: false)
+        try await waitUntil { browser.expandedFolders[report.id]?.count == 2 }
+        #expect(names(browser.listing.entries) == ["Report", "Report Archive", "Report deep.txt", "Report.txt"])
+        let child = try entry("Report.txt")
+        #expect(browser.listing.depth(of: child.id) == 1)
+        #expect(browser.urls(for: [child.id]).count == 1)
+
+        browser.setDisplayMode(.columns)
+        browser.selectColumnItems([report.id], in: nil)
+        #expect(browser.urls(for: [child.id]).count == 1)
+    }
+
+    @Test func pasteShortcutFollowsTheKeyboardLayout() throws {
+        func pasteKey(_ id: String) throws -> CGKeyCode? {
+            let filter = [kTISPropertyInputSourceID as String: "com.apple.keylayout." + id] as CFDictionary
+            let sources = try #require(TISCreateInputSourceList(filter, true)?.takeRetainedValue() as? [TISInputSource])
+            let source = try #require(sources.first, "\(id)")
+            let layout = try #require(TISGetInputSourceProperty(source, kTISPropertyUnicodeKeyLayoutData))
+            return ClipboardPaste.pasteKey(in: Unmanaged<CFData>.fromOpaque(layout).takeUnretainedValue() as Data)
+        }
+        #expect(try pasteKey("US") == CGKeyCode(kVK_ANSI_V))
+        // This layout switches to QWERTY while ⌘ is down.
+        #expect(try pasteKey("DVORAK-QWERTYCMD") == CGKeyCode(kVK_ANSI_V))
+        #expect(try pasteKey("Dvorak") == CGKeyCode(kVK_ANSI_Period))
+        #expect(try pasteKey("Turkish") == CGKeyCode(kVK_ANSI_C))
+        #expect(try pasteKey("Russian") == CGKeyCode(kVK_ANSI_V))
+        #expect(try pasteKey("Turkmen") == nil)
     }
 
     @Test func sliderNameFollowsTheInterfaceLanguage() throws {

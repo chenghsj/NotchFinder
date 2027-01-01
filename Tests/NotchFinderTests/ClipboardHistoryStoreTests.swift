@@ -186,6 +186,34 @@ extension AppKitTests.ClipboardHistoryStoreTests {
         #expect(ClipboardStyledText.styled(html: Data("<img src='https://example.com/a.png'>".utf8), limit: 100) == nil)
     }
 
+    @Test func deeplyNestedHTMLFallsBackToPlainText() async throws {
+        func nested(_ open: String, _ close: String, _ count: Int) -> String {
+            String(repeating: open, count: count) + "<b>deep</b>" + String(repeating: close, count: count)
+        }
+        // Previews are made in the background, where the stack is much smaller than on the main thread.
+        func styled(_ html: String) async -> String? {
+            await Task.detached { ClipboardStyledText.styled(html: Data(html.utf8), limit: 20_000)?.string }.value
+        }
+        for count in [300, 20_000] {
+            for (open, close) in [("<div>", "</div>"), ("<ul><li>", "</li></ul>"), ("<span>", ""), ("<DIV title='</div>'>", "</DIV>"),
+                                  ("<table><tr><td>", "</td></tr></table>"), ("<div></b>", "</div>")] {
+                #expect(await styled(nested(open, close, count)) == nil, "\(open) × \(count)")
+            }
+        }
+        // The deepest pages that are still read.
+        #expect(await styled(nested("<div>", "</div>", 190)) == "deep")
+        #expect(await styled(nested("<table><tbody><tr><td>", "</td></tr></tbody></table>", 190)) == "deep")
+        #expect(await styled(nested("<ul><li><p>", "</p></li></ul>", 190))?.contains("deep") == true)
+        // Broken pages can nest deeper than the check can tell, and are read without overflowing the stack.
+        #expect(await styled(nested("<td><li>", "", 2000))?.hasSuffix("deep") == true)
+        // Long pages whose tags do not nest.
+        for flat in ["<p>a", "<li>a", "a<br>", "a<img src='x'>", "<div>a</div>", "a<path/>", "<!-- <div> -->a",
+                     "<script>'<div>'</script>a", "<span title='<div>'>a</span>"] {
+            let text = await styled(String(repeating: flat, count: 2000) + "<b>end</b>")
+            #expect(text?.hasSuffix("end") == true, "\(flat)")
+        }
+    }
+
     @Test func oversizedStyledRepresentationsFallBackToPlainText() throws {
         let board = NSPasteboard.withUniqueName()
         defer { board.releaseGlobally() }
