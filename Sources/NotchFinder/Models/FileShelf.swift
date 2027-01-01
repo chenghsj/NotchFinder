@@ -11,9 +11,58 @@ final class FileShelf {
         fileprivate(set) var entry: FileEntry
         /// Finds the file again after it is renamed or moved.
         fileprivate var bookmark: Data?
+        /// Tells the file apart from another one that takes over its path.
+        fileprivate var fileID: FileID?
         fileprivate(set) var isAvailable = true
 
         var url: URL { entry.url }
+
+        fileprivate func found(at url: URL) -> Self {
+            var item = self
+            item.entry = FileBrowser.readEntry(at: url)
+            item.bookmark = (try? url.bookmarkData()) ?? bookmark
+            item.fileID = FileID(at: url)
+            item.isAvailable = true
+            return item
+        }
+    }
+
+    /// Identifies a file on its volume. The device number is left out because it can change when a drive is reconnected.
+    fileprivate struct FileID: Equatable, Sendable {
+        let inode: UInt64
+        let createdSeconds: Int
+        let createdNanoseconds: Int
+
+        init?(at url: URL) {
+            var info = stat()
+            guard lstat(url.path, &info) == 0 else { return nil }
+            inode = info.st_ino
+            createdSeconds = info.st_birthtimespec.tv_sec
+            createdNanoseconds = info.st_birthtimespec.tv_nsec
+        }
+
+        init?(stored: Any?) {
+            guard let values = stored as? [NSNumber], values.count == 3 else { return nil }
+            inode = values[0].uint64Value
+            createdSeconds = values[1].intValue
+            createdNanoseconds = values[2].intValue
+        }
+
+        var stored: [NSNumber] {
+            [NSNumber(value: inode), NSNumber(value: createdSeconds), NSNumber(value: createdNanoseconds)]
+        }
+
+        /// Where the file is now on the volume that holds `url`. Nil when it is gone or the volume cannot look it up.
+        func location(onVolumeOf url: URL) -> URL? {
+            var volume = statfs()
+            guard statfs(url.deletingLastPathComponent().path, &volume) == 0 else { return nil }
+            var buffer = [CChar](repeating: 0, count: Int(MAXPATHLEN))
+            guard fsgetpath(&buffer, buffer.count, &volume.f_fsid, inode) > 0 else { return nil }
+            let path = String(decoding: buffer.prefix { $0 != 0 }.map(UInt8.init(bitPattern:)), as: UTF8.self)
+            let found = URL(fileURLWithPath: path).standardizedFileURL
+            // The volume can give the number to a new file after the old one is deleted.
+            return FileID(at: found) == self ? found : nil
+        }
     }
 
     private struct DropResult { let message: String? }
@@ -42,7 +91,8 @@ final class FileShelf {
             guard let path = value["path"] as? String, path.hasPrefix("/") else { return nil }
             // Reading the file waits until the panel opens.
             let url = URL(fileURLWithPath: path, isDirectory: value["folder"] as? Bool ?? false)
-            return Item(id: UUID(), entry: FileEntry(unreadItemAt: url), bookmark: value["bookmark"] as? Data)
+            return Item(id: UUID(), entry: FileEntry(unreadItemAt: url), bookmark: value["bookmark"] as? Data,
+                        fileID: FileID(stored: value["fileID"]))
         }
         self.items = items
         isVisible = !items.isEmpty
@@ -65,7 +115,8 @@ final class FileShelf {
         return Task {
             let added = await Task.detached(priority: .userInitiated) {
                 urls.filter(Self.exists).map { url in
-                    Item(id: UUID(), entry: FileBrowser.readEntry(at: url), bookmark: try? url.bookmarkData())
+                    Item(id: UUID(), entry: FileBrowser.readEntry(at: url), bookmark: try? url.bookmarkData(),
+                         fileID: FileID(at: url))
                 }
             }.value
             // Another drop may have added the same file in the meantime.
@@ -170,16 +221,24 @@ final class FileShelf {
         defaults.set(items.map { item in
             var value: [String: Any] = ["path": item.url.path, "folder": item.entry.isFolder]
             value["bookmark"] = item.bookmark
+            value["fileID"] = item.fileID?.stored
             return value
         }, forKey: Self.storageKey)
     }
 
     private nonisolated static func locate(_ item: Item, trashPath: String?) -> Item {
         var item = item
-        if exists(item.url) {
+        if let current = FileID(at: item.url) {
+            if let original = item.fileID, original != current,
+               let moved = original.location(onVolumeOf: item.url),
+               isReplaced(item.url, movedTo: moved, trashPath: trashPath) {
+                return item.found(at: moved)
+            }
+            // Saving a document often replaces its file, so the path still leads to the right one.
             var url = item.url
             url.removeAllCachedResourceValues()
             item.entry = FileBrowser.readEntry(at: url)
+            item.fileID = current
             item.isAvailable = true
             return item
         }
@@ -192,10 +251,15 @@ final class FileShelf {
             item.isAvailable = false
             return item
         }
-        item.entry = FileBrowser.readEntry(at: url)
-        item.bookmark = (try? url.bookmarkData()) ?? bookmark
-        item.isAvailable = true
-        return item
+        return item.found(at: url)
+    }
+
+    /// Whether the collected file now lives in another folder while a different file uses its old path.
+    /// An original left in the same folder is usually the backup an editor made when it saved a new version.
+    private nonisolated static func isReplaced(_ url: URL, movedTo moved: URL, trashPath: String?) -> Bool {
+        let folder = url.deletingLastPathComponent().resolvingSymlinksInPath().path
+        return moved.deletingLastPathComponent().resolvingSymlinksInPath().path != folder
+            && !isInTrash(moved, trashPath: trashPath)
     }
 
     private nonisolated static func exists(_ url: URL) -> Bool {

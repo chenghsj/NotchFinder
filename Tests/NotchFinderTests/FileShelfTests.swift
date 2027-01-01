@@ -1,5 +1,6 @@
 import AppKit
 import Foundation
+import SwiftUI
 import Testing
 @testable import NotchFinder
 
@@ -56,6 +57,94 @@ extension AppKitTests.FileShelfTests {
         try fixture.move(inTrash, to: trashed)
         shelf.refresh()
         try await waitUntil { shelf.items.map(\.isAvailable) == [false, true] }
+    }
+
+    @Test func followsTheCollectedFileWhenAnotherOneTakesItsPath() async throws {
+        let fixture = try ShelfFixture()
+        defer { fixture.cleanUp() }
+        let original = try fixture.file("A/Report.txt")
+        await fixture.shelf().add([original])?.value
+        let moved = fixture.root.appending(path: "B/Report.txt")
+        try fixture.move(original, to: moved)
+        try Data("someone else's".utf8).write(to: original)
+
+        // The identity survives a relaunch.
+        let shelf = fixture.shelf()
+        #expect(shelf.beginDrag(Set(shelf.items.map(\.id))).map(\.path) == [moved.path])
+        shelf.endDrag([], isUpdatingFiles: false)
+        #expect(fixture.shelf().items.map(\.url.path) == [moved.path])
+    }
+
+    @Test func savingADocumentKeepsItsPathOnTheShelf() async throws {
+        let fixture = try ShelfFixture()
+        defer { fixture.cleanUp() }
+        let replaced = try fixture.file("A/Replaced.txt")
+        let backedUp = try fixture.file("A/BackedUp.txt")
+        let trashed = try fixture.file("A/Trashed.txt")
+        let shelf = fixture.shelf()
+        await shelf.add([replaced, backedUp, trashed])?.value
+
+        try Data("version 2".utf8).write(to: replaced, options: .atomic)
+        // Some editors rename the original to a backup, and others move it to the Trash.
+        try fixture.move(backedUp, to: fixture.root.appending(path: "A/BackedUp.txt~"))
+        try fixture.move(trashed, to: fixture.trash.appending(path: "Trashed.txt"))
+        for file in [backedUp, trashed] { try Data("version 2".utf8).write(to: file) }
+
+        let urls = shelf.beginDrag(Set(shelf.items.map(\.id)))
+        #expect(urls.map(\.path) == [replaced, backedUp, trashed].map(\.path))
+        #expect(try urls.allSatisfy { try Data(contentsOf: $0) == Data("version 2".utf8) })
+        shelf.endDrag([], isUpdatingFiles: false)
+
+        // The new version is the one to follow from now on.
+        let moved = fixture.root.appending(path: "B/Replaced.txt")
+        try fixture.move(replaced, to: moved)
+        try Data("unrelated".utf8).write(to: replaced)
+        #expect(shelf.beginDrag([shelf.items[0].id]).map(\.path) == [moved.path])
+    }
+
+    @Test func missingShelfItemsOfferOnlyRemovalToVoiceOver() async throws {
+        let fixture = try ShelfFixture()
+        defer { fixture.cleanUp() }
+        let files = try ["A/Kept.txt", "A/Deleted.txt"].map(fixture.file)
+        let settings = NotchSettings(defaults: fixture.defaults)
+        let clipboard = ClipboardHistory(defaults: fixture.defaults, storageURL: fixture.root.appending(path: "clipboard.plist"))
+        let tabs = BrowserTabs(initialDirectory: fixture.root, settings: settings, clipboardHistory: clipboard,
+                               sidebar: SidebarLocations(defaults: fixture.defaults, trashDirectory: fixture.trash))
+        await tabs.shelf.add(files)?.value
+        try FileManager.default.removeItem(at: files[1])
+        tabs.shelf.refresh()
+        try await waitUntil { tabs.shelf.items.map(\.isAvailable) == [true, false] }
+
+        let host = NSHostingView(rootView: ShelfStrip(shelf: tabs.shelf, tabs: tabs, settings: settings,
+                                                       onFileDragMoved: { _ in }, onFileDragEnded: {}))
+        let window = NSWindow(contentRect: NSRect(x: 80, y: 80, width: 600, height: 120), styleMask: .borderless,
+                              backing: .buffered, defer: false)
+        window.isReleasedWhenClosed = false
+        window.contentView = host
+        window.orderFrontRegardless()
+        defer { window.orderOut(nil) }
+        // SwiftUI builds its accessibility tree only when an assistive app asks for it.
+        func setAssistiveAccess(_ enabled: Bool) {
+            NSApplication.shared.perform(NSSelectorFromString("accessibilitySetValue:forAttribute:"),
+                                         with: enabled, with: "AXEnhancedUserInterface")
+        }
+        setAssistiveAccess(true)
+        defer { setAssistiveAccess(false) }
+        func actions(of label: String) -> Set<String>? {
+            host.layoutSubtreeIfNeeded()
+            func find(_ element: NSObject) -> Set<String>? {
+                if element.value(forKey: "accessibilityLabel") as? String == label {
+                    let actions = element.value(forKey: "accessibilityCustomActions") as? [NSAccessibilityCustomAction]
+                    return Set((actions ?? []).map(\.name))
+                }
+                let children = element.value(forKey: "accessibilityChildren") as? [NSObject] ?? []
+                return children.lazy.compactMap(find).first
+            }
+            return find(host)
+        }
+        try await waitUntil { actions(of: "Kept.txt") != nil }
+        #expect(actions(of: "Kept.txt") == [L10n.text("開啟"), L10n.text("從暫存架移除")])
+        #expect(actions(of: L10n.text("找不到「%@」", "Deleted.txt")) == [L10n.text("從暫存架移除")])
     }
 
     @Test func itemsLeaveTheShelfOnlyAfterTheyAreDelivered() async throws {

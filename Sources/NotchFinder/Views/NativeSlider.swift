@@ -16,13 +16,14 @@ struct NativeSlider: NSViewRepresentable {
         let slider = NSSlider(value: value, minValue: bounds.lowerBound, maxValue: bounds.upperBound,
                               target: context.coordinator, action: #selector(Coordinator.change(_:)))
         slider.isContinuous = true
-        slider.setAccessibilityLabel(title)
         return slider
     }
 
     func updateNSView(_ slider: NSSlider, context: Context) {
         context.coordinator.value = $value
         slider.isEnabled = isEnabled
+        // The title follows the interface language.
+        slider.setAccessibilityLabel(title)
         if slider.doubleValue != value { slider.doubleValue = value }
     }
 

@@ -341,6 +341,80 @@ extension AppKitTests.ClipboardHistoryStoreTests {
         #expect(try !store.load().needsRewrite)
     }
 
+    @Test func unreadableHistoryIsKeptUntilTheUserClearsIt() throws {
+        let fixture = try Fixture()
+        defer { fixture.cleanUp() }
+        let board = NSPasteboard.withUniqueName()
+        defer { board.releaseGlobally() }
+        let store = ClipboardHistoryStore(url: fixture.archive)
+        var saved = fixture.entries
+        saved[1].isPinned = true
+        try store.save(saved)
+        let locked = fixture.payloadURL(for: saved[0].id)
+        try #require(chmod(locked.path, 0) == 0)
+
+        let history = ClipboardHistory(pasteboard: board, defaults: fixture.defaults, storageURL: fixture.archive)
+        #expect(history.storageFailed && history.entries.isEmpty && history.canClear)
+        try #require(ClipboardContents.text("New").write(to: board))
+        history.setRecording(true)
+        defer { history.setRecording(false) }
+        history.retention = .month
+        history.finishSaving()
+        #expect(history.entries.map(\.contents) == [.text("New")])
+        #expect(history.storageFailed)
+
+        // The next launch can read everything again.
+        try #require(chmod(locked.path, 0o600) == 0)
+        #expect(try store.load().entries == saved)
+
+        history.clear()
+        history.finishSaving()
+        #expect(try store.load().entries.isEmpty)
+        #expect(try FileManager.default.contentsOfDirectory(atPath: fixture.payloadDirectory.path).isEmpty)
+        try #require(ClipboardContents.text("Saved again").write(to: board))
+        history.sample(allowPrompt: true)
+        history.finishSaving()
+        #expect(try store.load().entries.map(\.contents) == [.text("Saved again")])
+    }
+
+    @Test func copiesMadeWhileRecordingIsOffStayOutOfTheHistory() throws {
+        let fixture = try Fixture()
+        defer { fixture.cleanUp() }
+        let board = NSPasteboard.withUniqueName()
+        defer { board.releaseGlobally() }
+        var frontmost: String? = "com.example.editor"
+        func makeHistory() -> ClipboardHistory {
+            ClipboardHistory(pasteboard: board, defaults: fixture.defaults, storageURL: fixture.archive,
+                             frontmostApp: { frontmost })
+        }
+        let history = makeHistory()
+        history.setExcluded(true, app: "com.example.passwords")
+        // Turning recording on for the first time still keeps what is on the clipboard.
+        try #require(ClipboardContents.text("first").write(to: board))
+        history.setRecording(true)
+        #expect(history.entries.map(\.contents) == [.text("first")])
+
+        history.setRecording(false)
+        frontmost = "com.example.passwords"
+        try #require(ClipboardContents.text("secret").write(to: board))
+        frontmost = "com.example.editor"
+        history.setRecording(true)
+        history.sample(allowPrompt: true)
+        #expect(history.entries.map(\.contents) == [.text("first")])
+        try #require(ClipboardContents.text("second").write(to: board))
+        history.sample(allowPrompt: true)
+        #expect(history.entries.map(\.contents) == [.text("second"), .text("first")])
+
+        // The same holds when the app was relaunched in between.
+        history.setRecording(false)
+        history.finishSaving()
+        try #require(ClipboardContents.text("secret").write(to: board))
+        let relaunched = makeHistory()
+        relaunched.setRecording(true)
+        defer { relaunched.setRecording(false) }
+        #expect(relaunched.entries.map(\.contents) == [.text("second"), .text("first")])
+    }
+
     @Test func rapidUpdatesPersistTheLatestEntriesAndClearWins() throws {
         let fixture = try Fixture()
         defer { fixture.cleanUp() }

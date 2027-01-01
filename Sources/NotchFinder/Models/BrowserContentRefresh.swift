@@ -21,6 +21,9 @@ final class BrowserContentRefresh {
         var read: @MainActor (FileBrowser.Destination, Bool) async throws -> [FileEntry]
         var searchUpdates: @MainActor (SpotlightFileSearch.Scope, Bool) -> AsyncThrowingStream<[FileEntry], Error>
         var watch: Watch = FolderChangeMonitor.init(directories:onFailure:receive:)
+        var searchNames: @Sendable (SpotlightFileSearch.Scope, Bool) async throws -> [FileEntry] = {
+            try await SpotlightFileSearch.read(in: $0, includeHidden: $1)
+        }
 
         static let live = Self(read: FileBrowser.readContents(at:includeHidden:),
                                searchUpdates: SpotlightFileSearch.updates(in:includeHidden:))

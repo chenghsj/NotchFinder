@@ -245,6 +245,7 @@ final class FileBrowser {
     }
     @ObservationIgnored private var subfolderSearch: (query: String, folder: URL, hidden: Bool)?
     @ObservationIgnored private var subfolderTask: Task<Void, Never>?
+    @ObservationIgnored private var isContentActive = false
     var searchesSubfolders: Bool { settings.searchesSubfolders }
     var terminalApp: String { settings.terminalApp }
     deinit {
@@ -263,7 +264,7 @@ final class FileBrowser {
         filterDidChange()
     }
 
-    private func updateSubfolderSearch(for query: String) {
+    private func updateSubfolderSearch(for query: String, refreshing: Bool = false) {
         guard !query.isEmpty, settings.searchesSubfolders, !showsTrash, case .folder(let folder) = destination else {
             subfolderTask?.cancel()
             subfolderTask = nil
@@ -272,25 +273,61 @@ final class FileBrowser {
             return
         }
         // A refresh of the folder keeps the matches already found for the same search.
-        if let subfolderSearch, subfolderSearch == (query, folder, showsHidden) { return }
+        let isRepeat = subfolderSearch.map { $0 == (query, folder, showsHidden) } ?? false
+        guard !isRepeat || refreshing else { return }
         subfolderSearch = (query, folder, showsHidden)
         subfolderTask?.cancel()
-        subfolderMatches = []
+        if !isRepeat { subfolderMatches = [] }
         let hidden = showsHidden
-        subfolderTask = Task { [weak self] in
-            // Wait for a pause in typing before asking Spotlight.
-            try? await Task.sleep(for: .milliseconds(250))
-            guard !Task.isCancelled,
-                  let found = try? await SpotlightFileSearch.read(in: .name(query, in: folder), includeHidden: hidden),
-                  !Task.isCancelled, let self else { return }
-            let parent = FileBrowser.canonicalFolderPath(folder)
-            // The current folder's own items are already listed by the filter.
-            subfolderMatches = found.filter {
-                FileBrowser.canonicalFolderPath($0.url.deletingLastPathComponent()) != parent
+        let known = subfolderMatches
+        subfolderTask = Task { [weak self, search = contentSource.searchNames] in
+            if isRepeat {
+                // Items just moved, renamed, or deleted leave the list before Spotlight answers.
+                let present = await Self.existingEntries(in: known)
+                guard !Task.isCancelled else { return }
+                self?.applySubfolderMatches(present, in: folder)
+            } else {
+                // Wait for a pause in typing before asking Spotlight.
+                try? await Task.sleep(for: .milliseconds(250))
             }
-            subfolderTask = nil
-            listingRevision &+= 1
+            for delay in Self.staleSearchDelays + [nil] {
+                guard !Task.isCancelled, let found = try? await search(.name(query, in: folder), hidden) else { return }
+                let present = await Self.existingEntries(in: found)
+                guard !Task.isCancelled else { return }
+                self?.applySubfolderMatches(present, in: folder)
+                // A missing file means that the index has not caught up with a recent change yet.
+                guard present.count < found.count, let delay else { return }
+                try? await Task.sleep(for: delay)
+            }
         }
+    }
+
+    private nonisolated static let staleSearchDelays: [Duration?] = [.milliseconds(500), .seconds(1), .seconds(2), .seconds(4)]
+
+    private nonisolated static func existingEntries(in files: [FileEntry]) async -> [FileEntry] {
+        guard !files.isEmpty else { return [] }
+        return await Task.detached(priority: .userInitiated) {
+            files.filter { file in
+                var info = stat()
+                return lstat(file.url.path, &info) == 0
+            }
+        }.value
+    }
+
+    private func applySubfolderMatches(_ found: [FileEntry], in folder: URL) {
+        let parent = Self.canonicalFolderPath(folder)
+        // The current folder's own items are already listed by the filter.
+        let matches = found.filter { Self.canonicalFolderPath($0.url.deletingLastPathComponent()) != parent }
+        guard subfolderMatches != matches else { return }
+        subfolderMatches = matches
+        listingRevision &+= 1
+        if !selection.isEmpty { selectItems(selection) }
+    }
+
+    /// Searches again for the same text, keeping the current matches until the answer arrives.
+    private func refreshSubfolderSearch() {
+        guard let subfolderSearch else { return }
+        updateSubfolderSearch(for: subfolderSearch.query, refreshing: true)
     }
 
     private func filterDidChange() {
@@ -697,6 +734,8 @@ final class FileBrowser {
             openError = nil
         }
         contentRefresh.setActive(active, includeHidden: showsHidden, revalidation: revalidation)
+        if active, !isContentActive { refreshSubfolderSearch() }
+        isContentActive = active
         if active { _ = visitPendingDestinationFolder() }
     }
 
@@ -895,6 +934,7 @@ final class FileBrowser {
     func receive(_ result: FileOperationHistory.Completion) {
         if case .finderCleanup(let warning) = result {
             contentRefresh.reload(quietly: true)
+            refreshSubfolderSearch()
             if let warning { showOperationMessage(warning) }
             return
         }
@@ -904,7 +944,10 @@ final class FileBrowser {
 
     func showOperationMessage(_ message: String?) { openError = message }
 
-    func reload() { contentRefresh.reload() }
+    func reload() {
+        contentRefresh.reload()
+        refreshSubfolderSearch()
+    }
 
     private func applyContentChange(_ change: BrowserContentRefresh.Change) {
         switch change {

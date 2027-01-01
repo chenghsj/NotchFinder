@@ -359,6 +359,10 @@ struct PreferencesView: View {
             if clipboardHistory.storageFailed {
                 Section {
                     warning(L10n.text("無法存取本機剪貼簿歷史"), color: .orange)
+                } footer: {
+                    if clipboardHistory.keepsUnreadableHistory {
+                        Text(L10n.text("為了保留已儲存的記錄，新項目在結束 Notch Finder 後不會留下。選擇「清除記錄…」可重新開始儲存。"))
+                    }
                 }
             }
             Section {
@@ -407,7 +411,7 @@ struct PreferencesView: View {
             }
             Section {
                 Button(L10n.text("清除記錄…"), role: .destructive) { confirmsClearingClipboard = true }
-                    .disabled(clipboardHistory.entries.isEmpty)
+                    .disabled(!clipboardHistory.canClear)
             }
         }
         .formStyle(.grouped)
