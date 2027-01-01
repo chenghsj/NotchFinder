@@ -132,12 +132,17 @@ final class FileBrowser {
     @ObservationIgnored var onConfirmDeletion: ((FileBrowser, TrashRemovalRequest.Selection, [TrashRemovalRequest]) -> Void)?
     private var selectedURLs: Set<URL> = []
     private(set) var selection: Set<URL> {
-        get { isFiltering ? [] : selectedURLs }
+        get { isAwaitingMatches ? [] : selectedURLs }
         set { selectedURLs = newValue }
     }
 
+    /// The matches for the current search are being worked out. After a refresh, the earlier ones stay until then.
     private(set) var isFiltering = false
+    /// Nothing can be listed yet for the current search.
+    var isAwaitingMatches: Bool { isFiltering && filteredSearch == nil }
     private var filteredEntries: [FileEntry]?
+    /// The search that `filteredEntries` answers.
+    private var filteredSearch: (query: String, destination: Destination)?
     @ObservationIgnored private var filterTask: Task<Void, Never>?
     @ObservationIgnored private(set) lazy var search = PanelSearch { [weak self] in
         self?.filterDidChange()
@@ -340,38 +345,49 @@ final class FileBrowser {
     private func updateFilter() {
         filterTask?.cancel()
         filterTask = nil
-        listingRevision &+= 1
         let query = filter.trimmingCharacters(in: .whitespacesAndNewlines)
         updateSubfolderSearch(for: query)
         guard !query.isEmpty else {
             filteredEntries = nil
+            filteredSearch = nil
             isFiltering = false
+            listingRevision &+= 1
             return
         }
         // Small folders can update within the same input event.
         guard entries.count > 512 else {
             filteredEntries = entries.filter { $0.matches(query) }
+            filteredSearch = (query, destination)
             isFiltering = false
+            listingRevision &+= 1
             return
         }
         isFiltering = true
-        filteredEntries = []
+        // Clearing the rows on every refresh would lose the scroll position and the selection.
+        if filteredSearch.map({ $0 != (query, destination) }) ?? true {
+            filteredEntries = []
+            filteredSearch = nil
+            listingRevision &+= 1
+        }
         filterTask = Task.detached(priority: .userInitiated) { [weak self, entries] in
             var matches: [FileEntry] = []
             for entry in entries {
                 guard !Task.isCancelled else { return }
                 if entry.matches(query) { matches.append(entry) }
             }
-            await self?.finishFiltering(matches)
+            await self?.finishFiltering(matches, for: query)
         }
     }
 
-    private func finishFiltering(_ matches: [FileEntry]) {
+    private func finishFiltering(_ matches: [FileEntry], for query: String) {
         guard !Task.isCancelled else { return }
         filterTask = nil
-        filteredEntries = matches
+        if isAwaitingMatches || filteredEntries != matches {
+            filteredEntries = matches
+            filteredSearch = (query, destination)
+            listingRevision &+= 1
+        }
         isFiltering = false
-        listingRevision &+= 1
         pruneExpandedFolders()
         if !isLoading { applyPendingExtractedSelection(fromRoot: false) }
     }
@@ -433,7 +449,7 @@ final class FileBrowser {
     }
 
     func selectItems(_ items: Set<URL>) {
-        guard !isFiltering else { return }
+        guard !isAwaitingMatches else { return }
         guard !items.isEmpty else {
             if !selection.isEmpty { selection = [] }
             return
@@ -451,7 +467,7 @@ final class FileBrowser {
     }
 
     func selectAll() {
-        guard !isFiltering else { return }
+        guard !isAwaitingMatches else { return }
         let listing = self.listing
         if listing.displayMode == .columns {
             selectColumnItems(Set(listing.entries(in: activeColumn).map(\.id)), in: activeColumn)
@@ -473,7 +489,7 @@ final class FileBrowser {
     func moveIconSelection(columns: Int, rows: Int) -> Bool {
         guard displayMode == .icons else { return false }
         let entries = listing.entries
-        guard !isFiltering, !entries.isEmpty else { return true }
+        guard !isAwaitingMatches, !entries.isEmpty else { return true }
         let backward = columns < 0 || rows < 0
         let selected = backward
             ? entries.firstIndex { selection.contains($0.id) }
@@ -494,7 +510,7 @@ final class FileBrowser {
     }
 
     var outline: FileListing.Outline {
-        let overlappingRoots = if case .tag = destination { true } else { false }
+        let overlappingRoots = if case .tag = destination { true } else { !subfolderMatches.isEmpty }
         return FileListing.Outline(expanded: inlineExpansions, childrenByFolder: expandedFolders, overlappingRoots: overlappingRoots)
     }
 
@@ -1028,9 +1044,9 @@ final class FileBrowser {
     }
 
     private func pruneExpandedFolders() {
-        guard !isFiltering else { return }
+        guard !isAwaitingMatches else { return }
         if !inlineExpansions.isEmpty {
-            let listEntries = outline.rows(from: entries)
+            let listEntries = outline.rows(from: entries + subfolderMatches)
             let surviving = inlineExpansions.intersection(listEntries.lazy.filter(\.canExpand).map(\.url))
             if surviving != inlineExpansions { inlineExpansions = surviving }
         }

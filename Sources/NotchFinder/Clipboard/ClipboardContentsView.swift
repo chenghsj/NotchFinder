@@ -600,13 +600,82 @@ enum ClipboardStyledText {
     /// would fetch remote images, so it is not used.
     static func styled(html: Data, limit: Int) -> NSAttributedString? {
         guard let source = String(data: html, encoding: .utf8) ?? String(data: html, encoding: .utf16),
-              let document = try? XMLDocument(xmlString: source,
-                                              options: [.documentTidyHTML, .nodeLoadExternalEntitiesNever]),
-              let root = document.rootElement() else { return nil }
-        let builder = HTMLText(limit: limit)
-        builder.append(root, style: .init())
-        return builder.result
+              !nestsTooDeeply(source) else { return nil }
+        return onLargeStack {
+            guard let document = try? XMLDocument(xmlString: source,
+                                                  options: [.documentTidyHTML, .nodeLoadExternalEntitiesNever]),
+                  let root = document.rootElement() else { return nil }
+            let builder = HTMLText(limit: limit)
+            builder.append(root, style: .init())
+            return builder.result
+        }
     }
+
+    /// The system's parser calls itself for every level of tags, and a few thousand levels overflow the stack of a
+    /// background thread. This stack fits as many as `ClipboardTextFormats.maxBytes` allows. Only the part in use takes memory.
+    private static func onLargeStack(_ work: @escaping () -> NSAttributedString?) -> NSAttributedString? {
+        nonisolated(unsafe) let work = work
+        nonisolated(unsafe) var result: NSAttributedString?
+        let finished = DispatchSemaphore(value: 0)
+        let thread = Thread {
+            autoreleasepool { result = work() }
+            finished.signal()
+        }
+        thread.stackSize = 512 << 20
+        thread.qualityOfService = .userInitiated
+        thread.start()
+        finished.wait()
+        return result
+    }
+
+    /// Whether the tags nest deeper than in any ordinary page. The parser takes minutes for large pages like that.
+    /// Broken tags can hide levels from this check, which then costs time but is still safe.
+    static func nestsTooDeeply(_ html: String, limit: Int = 200) -> Bool {
+        var html = html
+        return html.withUTF8 { bytes in
+            var open: [String] = [], index = 0
+            func skip(to end: String) {
+                while index < bytes.count, !bytes[index...].starts(with: end.utf8) { index += 1 }
+            }
+            while open.count <= limit, index < bytes.count {
+                index += 1
+                guard bytes[index - 1] == UInt8(ascii: "<"), index < bytes.count else { continue }
+                if bytes[index...].starts(with: "!--".utf8) {
+                    skip(to: "-->")
+                    continue
+                }
+                let closes = bytes[index] == UInt8(ascii: "/")
+                if closes { index += 1 }
+                let start = index
+                while index < bytes.count, bytes[index] > UInt8(ascii: " "),
+                      bytes[index] != UInt8(ascii: "/"), bytes[index] != UInt8(ascii: ">") { index += 1 }
+                let name = String(decoding: bytes[start..<index], as: UTF8.self).lowercased()
+                // A quoted value can contain tags.
+                while index < bytes.count, bytes[index] != UInt8(ascii: ">") {
+                    let isQuote = bytes[index] == UInt8(ascii: "\"") || bytes[index] == UInt8(ascii: "'")
+                    index += 1
+                    if isQuote, bytes[index - 2] == UInt8(ascii: "=") {
+                        skip(to: bytes[index - 1] == UInt8(ascii: "'") ? "'" : "\"")
+                        index += 1
+                    }
+                }
+                if closes {
+                    if open.last == name { open.removeLast() }
+                } else if name == "script" || name == "style" {
+                    skip(to: "</")
+                } else if name.first?.isLetter == true, !unnestedTags.contains(name), bytes[index - 1] != UInt8(ascii: "/") {
+                    open.append(name)
+                }
+            }
+            return open.count > limit
+        }
+    }
+
+    /// Tags without contents, and those that end where the next one begins. Pages often leave them open.
+    private static let unnestedTags: Set<String> = [
+        "area", "base", "br", "col", "embed", "hr", "img", "input", "link", "meta", "param", "source", "track", "wbr",
+        "p", "li", "dt", "dd", "thead", "tbody", "tfoot", "tr", "td", "th", "colgroup", "option", "optgroup"
+    ]
 
     private struct HTMLStyle {
         var bold = false, italic = false, underline = false, strikethrough = false
@@ -674,8 +743,24 @@ enum ClipboardStyledText {
             return text.attributedSubstring(from: range)
         }
 
+        private enum Step {
+            case open(XMLNode, HTMLStyle), close(name: String, HTMLStyle)
+        }
+
+        /// Walks the nodes with a list of steps, since recursion would use up the small stack of a background thread.
         func append(_ node: XMLNode, style: HTMLStyle) {
-            guard text.length < limit else { return }
+            var steps = [Step.open(node, style)]
+            while text.length < limit, let step = steps.popLast() {
+                switch step {
+                case .open(let node, let style): open(node, style: style, steps: &steps)
+                case .close(let name, let style):
+                    if name == "td" || name == "th" { add("\t", style: style, verbatim: true) }
+                    if Self.blocks.contains(name) { breakLine() }
+                }
+            }
+        }
+
+        private func open(_ node: XMLNode, style: HTMLStyle, steps: inout [Step]) {
             if node.kind == .text {
                 if let string = node.stringValue { add(string, style: style) }
                 return
@@ -698,12 +783,10 @@ enum ClipboardStyledText {
             default: break
             }
             if let css = element.attribute(forName: "style")?.stringValue { style.apply(css: css) }
-            let isBlock = Self.blocks.contains(name)
-            if isBlock { breakLine() }
+            if Self.blocks.contains(name) { breakLine() }
             if name == "li" { add("• ", style: style, verbatim: true) }
-            for child in element.children ?? [] { append(child, style: style) }
-            if name == "td" || name == "th" { add("\t", style: style, verbatim: true) }
-            if isBlock { breakLine() }
+            steps.append(.close(name: name, style))
+            for child in (element.children ?? []).reversed() { steps.append(.open(child, style)) }
         }
 
         private func breakLine() {

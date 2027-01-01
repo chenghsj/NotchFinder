@@ -6,7 +6,8 @@ struct FileReversal: Sendable {
         case move(to: URL)
         case trash(emptyFolderOnly: Bool, unlockOwned: Bool, location: FileTrash)
         case restore(to: URL, emptyFolderOnly: Bool, unlockOwned: Bool, location: FileTrash)
-        case setTags([FileTag])
+        /// Turns the tags this operation left on the file back into the earlier ones.
+        case setTags([FileTag], replacing: [FileTag])
     }
 
     struct MissingItem: LocalizedError {
@@ -113,7 +114,8 @@ struct FileReversal: Sendable {
         let identity = try Identity(at: item)
         let previous = FinderTags.readFileTags(at: item)
         try FinderTags.writeFileTags(tags, to: item)
-        return Self(item: item, action: .setTags(previous), previousIdentity: identity)
+        return Self(item: item, action: .setTags(previous, replacing: FinderTags.readFileTags(at: item)),
+                    previousIdentity: identity)
     }
 
     private static func trash(_ item: URL, emptyFolderOnly: Bool, unlockOwned: Bool, identity: Identity?, location: FileTrash) throws -> Self {
@@ -161,8 +163,11 @@ struct FileReversal: Sendable {
             return Self(item: destination,
                         action: .trash(emptyFolderOnly: emptyFolderOnly, unlockOwned: unlockOwned, location: location),
                         previousIdentity: current)
-        case .setTags(let previous):
-            return try Self.setTags(previous, on: item)
+        case .setTags(let previous, let replaced):
+            let tags = FinderTags.readFileTags(at: item)
+            let restored = FinderTags.replacing(replaced, with: previous, in: tags)
+            if restored != tags { try FinderTags.writeFileTags(restored, to: item) }
+            return Self(item: item, action: .setTags(replaced, replacing: previous), previousIdentity: current)
         }
     }
 

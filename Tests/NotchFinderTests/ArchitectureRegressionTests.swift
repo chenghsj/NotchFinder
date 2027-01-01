@@ -2226,6 +2226,41 @@ extension AppKitTests.ArchitectureRegressionTests {
         #expect(!browser.isFiltering && browser.displayedEntries.count == 1999)
     }
 
+    @Test func refreshingALargeFilteredFolderKeepsItsRows() async throws {
+        let fixture = try TestWorkspace()
+        defer { fixture.cleanUp() }
+        var files = (0..<2000).map { i in
+            let name = "Item-\(i)"
+            return FileEntry(url: fixture.directory.appending(path: name), name: name, isFolder: false,
+                             isSymbolicLink: false, fileKind: .file, fileSize: 0, modified: .distantPast, added: .distantPast)
+        }
+        let source = BrowserContentRefresh.Source(read: { _, _ in files }, searchUpdates: BrowserContentRefresh.Source.live.searchUpdates)
+        let browser = FileBrowser(initialDirectory: fixture.directory, settings: NotchSettings(defaults: fixture.defaults),
+                                  contentSource: source)
+        browser.reload()
+        try await waitUntil { browser.entries.count == 2000 }
+        browser.filter = "Item-1"
+        try await waitUntil { !browser.isFiltering }
+        let original = browser.listing.entries.map(\.id)
+        let removed = files[1999].id, kept = files[1].id
+        #expect(original.count == 1111)
+        browser.selectItems([kept, removed])
+
+        // The rows stay while the matches are worked out again, then change in one step.
+        files.removeLast()
+        var counts: [Int] = []
+        browser.reload()
+        for _ in 0..<1_000_000 where browser.isFiltering || browser.entries.count == 2000 {
+            if counts.last != browser.listing.entries.count { counts.append(browser.listing.entries.count) }
+            #expect(browser.selection.contains(kept))
+            await Task.yield()
+        }
+        #expect(browser.entries.count == 1999 && !browser.isFiltering)
+        #expect(counts == [1111])
+        #expect(browser.listing.entries.map(\.id) == original.filter { $0 != removed })
+        #expect(browser.selection == [kept])
+    }
+
     @Test func unchangedReloadKeepsSortedRowsAndColumnLoadingState() async throws {
         let fixture = try TestWorkspace()
         defer { fixture.cleanUp() }
