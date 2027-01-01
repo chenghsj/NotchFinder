@@ -107,8 +107,10 @@ struct ShelfStrip: View {
             }
             .accessibilityElement(children: .ignore)
             .accessibilityLabel(item.isAvailable ? item.entry.name : L10n.text("找不到「%@」", item.entry.name))
-            .accessibilityAction(named: L10n.text("開啟")) { open(item) }
-            .accessibilityAction(named: L10n.text("從暫存架移除"), remove)
+            .accessibilityActions {
+                if item.isAvailable { Button(L10n.text("開啟")) { open(item) } }
+                Button(L10n.text("從暫存架移除"), action: remove)
+            }
     }
 
     private func icon(_ entry: FileEntry) -> some View {

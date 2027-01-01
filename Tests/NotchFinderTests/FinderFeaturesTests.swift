@@ -1,6 +1,7 @@
 import AVFoundation
 import AppKit
 import Foundation
+import SwiftUI
 import Testing
 @testable import NotchFinder
 
@@ -219,6 +220,85 @@ extension AppKitTests.FinderFeaturesTests {
         #expect(browser.moveIconSelection(columns: 0, rows: -1) && selected() == ["B"])
         browser.selectItems([])
         #expect(browser.moveIconSelection(columns: 1, rows: 0) && selected() == ["A"])
+    }
+
+    @Test func shiftClickExtendsFromTheItemTheArrowKeysSelected() async throws {
+        let fixture = try FeatureTestWorkspace()
+        defer { fixture.cleanUp() }
+        for name in ["A", "B", "C", "D", "E"] { _ = try fixture.createFolder(name) }
+        let browser = FileBrowser(initialDirectory: fixture.directory, settings: NotchSettings(defaults: fixture.defaults))
+        browser.setDisplayMode(.icons)
+        browser.iconGridColumns = 5
+        browser.reload()
+        try await waitUntil { browser.entries.count == 5 }
+        var anchor: URL?
+        func click(_ name: String, _ modifiers: NSEvent.ModifierFlags = []) throws -> [String] {
+            let item = try #require(browser.entries.first { $0.name == name }).id
+            browser.selectItems(FileTiles.selection(clicking: item, modifiers: modifiers, in: browser.listing.entries,
+                                                    current: browser.selection, anchor: &anchor))
+            return browser.selection.map(\.lastPathComponent).sorted()
+        }
+
+        #expect(try click("A") == ["A"])
+        #expect(browser.moveIconSelection(columns: 1, rows: 0) && browser.moveIconSelection(columns: 1, rows: 0))
+        #expect(try click("E", .shift) == ["C", "D", "E"])
+        // Further Shift-clicks keep the same starting point, in both directions.
+        #expect(try click("D", .shift) == ["C", "D"])
+        #expect(try click("A", .shift) == ["A", "B", "C"])
+        #expect(try click("E", .command) == ["A", "B", "C", "E"])
+        #expect(try click("D", [.command, .shift]) == ["A", "B", "C", "D", "E"])
+        #expect(try click("B", .command) == ["A", "C", "D", "E"])
+    }
+
+    @Test func reloadingDropsStaleSubfolderMatchesAndWaitsForTheIndex() async throws {
+        let fixture = try FeatureTestWorkspace()
+        defer { fixture.cleanUp() }
+        let folder = try fixture.createFolder("Sub")
+        let old = folder.appending(path: "report-old.txt"), new = folder.appending(path: "report-new.txt")
+        let kept = folder.appending(path: "report-kept.txt")
+        for file in [old, kept] { try Data([1]).write(to: file) }
+        let index = SearchIndex([old, kept])
+        var source = BrowserContentRefresh.Source.live
+        source.searchNames = { _, _ in try await index.search() }
+        let settings = NotchSettings(defaults: fixture.defaults)
+        settings.searchesSubfolders = true
+        let browser = FileBrowser(initialDirectory: fixture.directory, settings: settings, contentSource: source)
+        browser.reload()
+        try await waitUntil { browser.entries.count == 1 }
+        browser.filter = "report"
+        func names() -> Set<String> { Set(browser.displayedEntries.map(\.url.lastPathComponent)) }
+        try await waitUntil { names() == ["report-old.txt", "report-kept.txt"] }
+
+        // Spotlight still answers with the old name right after a rename in the panel.
+        browser.beginEditing(.rename(old))
+        browser.editText = "report-new.txt"
+        browser.commitEditing()
+        try await waitUntil { names() == ["report-kept.txt"] }
+        await index.update([new, kept])
+        try await waitUntil { names() == ["report-new.txt", "report-kept.txt"] }
+
+        // A search that fails keeps what is still there, and reloading tries again.
+        await index.update(nil)
+        try FileManager.default.removeItem(at: kept)
+        browser.reload()
+        try await waitUntil { names() == ["report-new.txt"] }
+        try Data([1]).write(to: kept)
+        await index.update([new, kept])
+        browser.reload()
+        try await waitUntil { names() == ["report-new.txt", "report-kept.txt"] }
+    }
+
+    @Test func sliderNameFollowsTheInterfaceLanguage() throws {
+        func slider(_ title: String) -> NativeSlider { NativeSlider(title: title, value: .constant(1), bounds: 0...2) }
+        let host = NSHostingView(rootView: slider("Icon Size"))
+        host.layoutSubtreeIfNeeded()
+        func find(in view: NSView) -> NSSlider? { view as? NSSlider ?? view.subviews.lazy.compactMap(find(in:)).first }
+        let native = try #require(find(in: host))
+        #expect(native.accessibilityLabel() == "Icon Size")
+        host.rootView = slider("アイコンサイズ")
+        host.layoutSubtreeIfNeeded()
+        #expect(find(in: host) === native)
+        #expect(native.accessibilityLabel() == "アイコンサイズ")
     }
 
     @Test func foldersOpenInNewTabsAndCommandDigitsSwitchTheView() async throws {
@@ -1076,5 +1156,19 @@ private struct FeatureTestWorkspace {
     func cleanUp() {
         defaults.removePersistentDomain(forName: identifier)
         try? FileManager.default.removeItem(at: directory)
+    }
+}
+
+/// Stands in for Spotlight, whose index lags behind changes on disk.
+private actor SearchIndex {
+    private var files: [URL]?
+
+    init(_ files: [URL]) { self.files = files }
+
+    func update(_ files: [URL]?) { self.files = files }
+
+    func search() throws -> [FileEntry] {
+        guard let files else { throw URLError(.timedOut) }
+        return files.map { FileBrowser.readEntry(at: $0) }
     }
 }

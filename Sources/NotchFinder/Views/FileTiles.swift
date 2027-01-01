@@ -118,20 +118,26 @@ struct FileTiles: View {
 
     private func select(_ item: URL) {
         releaseSearchFocus()
-        let modifiers = NSEvent.modifierFlags
-        if modifiers.contains(.shift), let anchor,
-           let first = entries.firstIndex(where: { $0.id == anchor }),
-           let last = entries.firstIndex(where: { $0.id == item }) {
-            let range = Set(entries[min(first, last)...max(first, last)].map(\.id))
-            browser.selectItems(modifiers.contains(.command) ? browser.selection.union(range) : range)
-            return
-        }
-        if modifiers.contains(.command) {
-            browser.selectItems(browser.selection.symmetricDifference([item]))
-        } else {
-            browser.selectItems([item])
+        let selection = Self.selection(clicking: item, modifiers: NSEvent.modifierFlags, in: entries,
+                                       current: browser.selection, anchor: &anchor)
+        browser.selectItems(selection)
+    }
+
+    /// The selection after a click. Shift extends it from `anchor`, which every click keeps up to date.
+    static func selection(clicking item: URL, modifiers: NSEvent.ModifierFlags, in entries: [FileEntry],
+                          current: Set<URL>, anchor: inout URL?) -> Set<URL> {
+        if modifiers.contains(.shift) {
+            // The arrow keys and returning to an enclosing folder select an item without a click.
+            if current.count == 1, let only = current.first { anchor = only }
+            if let start = anchor,
+               let first = entries.firstIndex(where: { $0.id == start }),
+               let last = entries.firstIndex(where: { $0.id == item }) {
+                let range = Set(entries[min(first, last)...max(first, last)].map(\.id))
+                return modifiers.contains(.command) ? current.union(range) : range
+            }
         }
         anchor = item
+        return modifiers.contains(.command) ? current.symmetricDifference([item]) : [item]
     }
 }
 

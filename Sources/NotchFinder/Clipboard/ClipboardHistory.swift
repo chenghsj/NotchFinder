@@ -134,6 +134,8 @@ final class ClipboardHistory {
     @ObservationIgnored private let store: ClipboardHistoryStore
     @ObservationIgnored private let storageQueue = DispatchQueue(label: "local.notchfinder.clipboard-history")
     @ObservationIgnored private let pendingWrites = PendingClipboardHistoryWrites()
+    /// The saved history could not be read. Saving would replace it, so nothing is written until the user clears it.
+    private(set) var keepsUnreadableHistory = false
     @ObservationIgnored private var captureTimer: Timer?
     @ObservationIgnored private var isPreviewVisible = false
     @ObservationIgnored private var expirationTimer: Timer?
@@ -154,6 +156,7 @@ final class ClipboardHistory {
             entries = loaded.entries
             expireEntries(rewrite: loaded.needsRewrite)
         } catch {
+            keepsUnreadableHistory = true
             storageFailed = true
         }
     }
@@ -167,6 +170,8 @@ final class ClipboardHistory {
 
     func setRecording(_ enabled: Bool) {
         guard enabled != isRecording else { return }
+        // Something copied while the user had recording turned off stays out of the history.
+        if enabled, defaults.object(forKey: Self.preferenceKey) != nil { recordedChangeCount = pasteboard.changeCount }
         defaults.set(enabled, forKey: Self.preferenceKey)
         if enabled {
             start(allowPrompt: true)
@@ -195,7 +200,10 @@ final class ClipboardHistory {
         sample(allowPrompt: true, forcePreview: true)
     }
 
+    var canClear: Bool { !entries.isEmpty || storageFailed }
+
     func clear() {
+        keepsUnreadableHistory = false
         recordedChangeCount = pasteboard.changeCount
         entries.removeAll()
         persist()
@@ -409,7 +417,7 @@ final class ClipboardHistory {
     }
 
     private func persist() {
-        guard pendingWrites.enqueue(entries) else { return }
+        guard !keepsUnreadableHistory, pendingWrites.enqueue(entries) else { return }
         storageQueue.async { [weak self, pendingWrites, store] in
             var failed = false
             while let entries = pendingWrites.takeNext() {
